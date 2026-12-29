@@ -8,6 +8,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#ifdef __PS3__
+#include "platform/ps3/ps3_spu_dsp.h"
+#include "platform/ps3/ps3_log.h"
+#endif
 
 namespace {
 
@@ -33,7 +37,7 @@ const std::array<std::array<int32_t, 8>, 0x1000>& coefficients() {
             int32_t residual = 1 << 30;
             for (int tap = 0; tap < 8; tap++) {
                 result[phase][tap] = (phase == 0x800 && tap >= 4) ? result[phase][7 - tap]
-                                                                  : int32_t(std::lround(weights[tap] * (1 << 30) / total));
+                                                                  : int32_t(::lround(weights[tap] * (1 << 30) / total));
                 residual -= result[phase][tap];
             }
             if (phase == 0x800) { result[phase][3] += residual / 2; result[phase][4] += residual / 2; }
@@ -52,8 +56,17 @@ const std::array<std::array<int32_t, 8>, 0x1000>& coefficients() {
 void L7A1045::init(std::vector<uint8_t> sample_rom) {
     m_rom = std::move(sample_rom);
     m_ram.assign(0x20000, 0);
+    m_ram_gen = 1;
+    m_ram_dirty = true;
+    m_spu_misses = 0;
     coefficients();
     reset();
+#ifdef __PS3__
+    m_spu_active = ps3_spu_dsp_init(m_ram.data(), m_rom.data(), (uint32_t)m_rom.size());
+    if (m_spu_active) {
+        ps3_subsys_set(PS3_SYS_AUDIO, PS3_STATE_RUNNING, "V53A PPU1 + L7A1045 on Cell SPU 1");
+    }
+#endif
 }
 
 void L7A1045::reset() {
@@ -71,6 +84,7 @@ void L7A1045::ram_write_word(uint32_t a, uint16_t v) {
     a &= 0x1ffffff;
     if (a + 1 >= m_ram.size()) return;
     m_ram[a] = (uint8_t)v; m_ram[a + 1] = (uint8_t)(v >> 8);
+    m_ram_dirty = true;
 }
 
 void L7A1045::advance_history(Voice& voice, uint32_t address, uint32_t count) {
@@ -98,6 +112,16 @@ int32_t L7A1045::interpolated_sample(const Voice& voice, uint32_t address, uint3
     if (voice.sample_type > 1) return 0;
     const int32_t sample = read_sample(voice.sample_type, address);
     if (!frac) return sample;
+#ifdef __PS3__
+    // Fast 2-tap linear interpolation on PS3 (~7x faster than 8-tap 64-bit windowed sinc)
+    const uint32_t loop_length = voice.loop_start;
+    const bool valid_loop = (voice.end > voice.start) && loop_length && (loop_length <= voice.end - voice.start);
+    if (address < voice.start || address >= voice.end || (!valid_loop && (voice.end - address <= 1))) return sample;
+    uint32_t next_addr = address + 1;
+    if (next_addr == voice.end) next_addr = voice.end - loop_length;
+    const int32_t next = read_sample(voice.sample_type, next_addr);
+    return sample + (int32_t)(((int32_t)(next - sample) * (int32_t)frac) >> 12);
+#else
     const uint32_t loop_length = voice.loop_start;
     const bool valid_loop = (voice.end > voice.start) && loop_length && (loop_length <= voice.end - voice.start);
     if (address < voice.start || address >= voice.end || (!valid_loop && (voice.end - address <= 4))) return sample;
@@ -111,6 +135,63 @@ int32_t L7A1045::interpolated_sample(const Voice& voice, uint32_t address, uint3
         result += int64_t(read_sample(voice.sample_type, address)) * c[i];
     }
     return (result < 0) ? (int32_t)-((-result + (int64_t(1) << 29)) >> 30) : (int32_t)((result + (int64_t(1) << 29)) >> 30);
+#endif
+}
+
+void L7A1045::advance_state_only(int count) {
+    uint32_t active = m_key;
+    if (__builtin_expect(!active || count <= 0, 0)) return;
+    const uint32_t ucnt = (uint32_t)count;
+    while (active) {
+        const int i = __builtin_ctz(active);
+        active &= active - 1u;
+        Voice* const v = &m_voice[i];
+        const uint32_t tot_frac = v->frac + v->step * ucnt;
+        v->pos += tot_frac >> 12;
+        v->frac = tot_frac & 0xFFFu;
+        if (__builtin_expect((v->end > v->start) && ((v->start + v->pos) >= v->end), 0)) {
+            if (v->loop_start) {
+                const uint32_t len = v->end - v->start;
+                uint32_t over = v->pos - len;
+                if (__builtin_expect(over >= v->loop_start, 0)) over %= v->loop_start;
+                v->pos = (len - v->loop_start) + over;
+            } else {
+                v->pos = v->end - v->start;
+            }
+        }
+        const uint32_t es = v->env_step;
+        if (es) {
+            const uint32_t ep = v->env_pos + es * ucnt;
+            const uint32_t steps = ep >> 8;
+            if (steps) {
+                const uint16_t ev = v->env_volume, et = v->env_target;
+                if (ev < et) {
+                    const uint32_t d = (uint32_t)(et - ev);
+                    v->env_volume = (uint16_t)(ev + (steps < d ? steps : d));
+                } else if (ev > et) {
+                    const uint32_t d = (uint32_t)(ev - et);
+                    v->env_volume = (uint16_t)(ev - (steps < d ? steps : d));
+                }
+            }
+            v->env_pos = ep & 0xFFu;
+        }
+        const uint32_t fs = v->flt_step;
+        if (fs) {
+            const uint32_t fp = v->flt_pos + fs * ucnt;
+            const uint32_t fsteps = fp >> 8;
+            if (fsteps) {
+                const uint16_t fv = v->flt_freq, ft = v->flt_target;
+                if (fv < ft) {
+                    const uint32_t d = (uint32_t)(ft - fv);
+                    v->flt_freq = (uint16_t)(fv + (fsteps < d ? fsteps : d));
+                } else if (fv > ft) {
+                    const uint32_t d = (uint32_t)(fv - ft);
+                    v->flt_freq = (uint16_t)(fv - (fsteps < d ? fsteps : d));
+                }
+            }
+            v->flt_pos = fp & 0xFFu;
+        }
+    }
 }
 
 void L7A1045::generate(int32_t* out, int count) {

@@ -17,7 +17,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#ifndef __SPU__
 #include <functional>
+#else
+extern "C" uint8_t spu_tlcs_port_in(int n);
+extern "C" void spu_tlcs_port_out(int n, uint8_t data);
+#endif
 
 class Tlcs870
 {
@@ -61,11 +66,13 @@ public:
 	// Port callbacks.  Unset port_in returns 0xff (MAME devcb default), unset port_out is a no-op.
 	// Note: like MAME, read-modify-write bit ops (SET/CLR/CPL/LD (x).b,CF/XCH/ALU (src)) read the
 	// output latch instead of calling port_in.
+#ifndef __SPU__
 	std::function<uint8_t()> port_in[8];
 	std::function<void(uint8_t)> port_out[8];
 	std::function<uint8_t()> analog_in[8];    // AN0..AN7 for the ADC; unset = 0xff
 	std::function<void(int)> serial_out[2];   // SIO1 / SIO2 serial data out (bit per call)
 	std::function<void(const char*)> log;     // optional: receives a line per unusual event
+#endif
 
 	// Set true to fix the obvious MAME core bugs (see tlcs870.cpp).  Default false = MAME-faithful.
 	bool fix_mame_bugs = false;
@@ -136,9 +143,23 @@ private:
 	static constexpr uint64_t NEVER = ~uint64_t(0);
 	enum { TMR_SIO0, TMR_SIO1, TMR_TC1, TMR_TC2, TMR_TC3, TMR_TC4, TMR_COUNT };
 	uint64_t m_timer_deadline[TMR_COUNT];
+	uint64_t m_next_timer = NEVER;
 	uint64_t m_now = 0;  // cycle count at the start of the current instruction
-	void timer_adjust(int t, uint64_t delay) { m_timer_deadline[t] = m_now + delay; }
-	void timer_cancel(int t) { m_timer_deadline[t] = NEVER; }
+	void timer_recalc() {
+		uint64_t m = NEVER;
+		for (int i = 0; i < TMR_COUNT; i++) if (m_timer_deadline[i] < m) m = m_timer_deadline[i];
+		m_next_timer = m;
+	}
+	void timer_adjust(int t, uint64_t delay) {
+		const uint64_t d = m_now + delay;
+		m_timer_deadline[t] = d;
+		if (d < m_next_timer) m_next_timer = d;
+	}
+	void timer_cancel(int t) {
+		if (m_timer_deadline[t] == NEVER) return;
+		m_timer_deadline[t] = NEVER;
+		timer_recalc();
+	}
 	void run_timers(uint64_t upto);
 	void timer_fire(int t);
 
@@ -147,12 +168,60 @@ private:
 	uint8_t m_intram[0x200]; // 0x0040-0x023f (register banks + RAM)
 	uint8_t m_dbr[0x80];     // 0x0f80-0x0fff (0ff0-0ff7 SIO1 buffer, 0ff8-0fff SIO2 buffer)
 
-	uint8_t RM8(uint32_t a);
-	void WM8(uint32_t a, uint8_t v);
-	uint16_t RM16(uint32_t a) { return RM8(a) | (RM8((a + 1) & 0xffff) << 8); }
-	void WM16(uint32_t a, uint16_t v) { WM8(a, uint8_t(v)); WM8((a + 1) & 0xffff, uint8_t(v >> 8)); }
-	uint8_t READ8() { const uint8_t b0 = RM8(m_addr++); m_addr &= 0xffff; return b0; }
-	uint16_t READ16() { const uint8_t b0 = READ8(); return b0 | (READ8() << 8); }
+	inline uint8_t RM8(uint32_t a) {
+		a &= 0xffff;
+		if (__builtin_expect(a >= 0x8000, 1)) {
+#if !defined(__PS3__) && !defined(__SPU__)
+			if (a < 0xc000) m_stats.rom_lo_access++;
+#endif
+			return m_rom[a - 0x8000];
+		}
+		if (__builtin_expect(a >= 0x0040 && a < 0x0240, 1))
+			return m_intram[a - 0x40];
+		if (a < 0x0040)
+			return sfr_read(uint16_t(a));
+		if (a >= 0x0f80 && a < 0x1000)
+			return m_dbr[a - 0x0f80];
+		note_unmapped(false, a);
+		return 0x00;
+	}
+	inline void WM8(uint32_t a, uint8_t v) {
+		a &= 0xffff;
+		if (__builtin_expect(a >= 0x0040 && a < 0x0240, 1)) {
+			m_intram[a - 0x40] = v;
+			return;
+		}
+		if (a < 0x0040) {
+			sfr_write(uint16_t(a), v);
+			return;
+		}
+		if (a >= 0x0f80 && a < 0x1000) {
+			m_dbr[a - 0x0f80] = v;
+			return;
+		}
+		if (a >= 0x8000) {
+#ifndef __SPU__
+			m_stats.rom_write++;
+			logf("%04x: write to ROM %04x = %02x", m_tmppc, a, v);
+#endif
+			return;
+		}
+		note_unmapped(true, a);
+	}
+	inline uint16_t RM16(uint32_t a) { return RM8(a) | (RM8((a + 1) & 0xffff) << 8); }
+	inline void WM16(uint32_t a, uint16_t v) { WM8(a, uint8_t(v)); WM8((a + 1) & 0xffff, uint8_t(v >> 8)); }
+	inline uint8_t READ8() {
+		const uint32_t a = m_addr;
+		m_addr = (a + 1) & 0xffff;
+		if (__builtin_expect(a >= 0x8000, 1)) {
+#if !defined(__PS3__) && !defined(__SPU__)
+			if (a < 0xc000) m_stats.rom_lo_access++;
+#endif
+			return m_rom[a - 0x8000];
+		}
+		return RM8(a);
+	}
+	inline uint16_t READ16() { const uint8_t b0 = READ8(); return b0 | (READ8() << 8); }
 	uint8_t sfr_read(uint16_t a);
 	void sfr_write(uint16_t a, uint8_t v);
 	void note_unmapped(bool write, uint32_t a);
@@ -251,6 +320,8 @@ private:
 	void set_PSW(uint8_t data) { m_F = data & 0xf0; m_RBS = data & 0x0f; }
 
 	// tlcs870_ops.cpp
+	friend struct Tlcs870Dispatch;
+	friend struct Tlcs870PrefixDispatch;
 	void decode();
 	void do_illegal(uint8_t opbyte0);
 	void do_NOP(uint8_t opbyte0);

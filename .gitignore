@@ -65,6 +65,8 @@ recomp/kernel_funcs.txt
 tools/data/functions_*_sams64_2.txt
 tools/sections_buriki.py
 menu_art.*
+bg.png
+icon.png
 *.jpg
 *.jpeg
 *.webp

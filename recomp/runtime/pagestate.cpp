@@ -6,7 +6,9 @@
 //   - the game wrote to the page since (Windows' write watch reports it, note_written() stamps it), or
 //   - a load put other contents into it since (pagestate_load stamps what it copies).
 #define NOMINMAX
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "pagestate.h"
 
@@ -26,6 +28,7 @@ uint32_t g_last_pages = 0;
 
 // Stamp the pages written since the last call (and start the watch again).
 void note_written(bool stamp) {
+#ifdef _WIN32
     for (const Area& a : g_areas) {
         ULONG_PTR count = a.size / PAGE;
         DWORD granularity = 0;
@@ -38,12 +41,16 @@ void note_written(bool stamp) {
             for (ULONG_PTR i = 0; i < count; i++)
                 g_stamp[a.first_page + (uint32_t)(((uint8_t*)g_written[i] - a.data) / PAGE)] = g_epoch;
     }
+#else
+    (void)stamp;
+#endif
 }
 
 } // namespace
 
 uint8_t* pagestate_alloc(uint32_t size) {
     size = (size + PAGE - 1) & ~(PAGE - 1);
+#ifdef _WIN32
     // BURIKI_NOWATCH=1: plain memory, in case the write watch ever misbehaves (states then copy everything)
     if (getenv("BURIKI_NOWATCH")) return (uint8_t*)calloc(1, size);
     uint8_t* p = (uint8_t*)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
@@ -53,6 +60,9 @@ uint8_t* pagestate_alloc(uint32_t size) {
     if (g_written.size() < size / PAGE) g_written.resize(size / PAGE);
     g_total += size;
     return p;
+#else
+    return (uint8_t*)calloc(1, size);
+#endif
 }
 
 bool pagestate_owns(const uint8_t* data) {

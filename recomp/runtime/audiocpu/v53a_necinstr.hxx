@@ -247,7 +247,7 @@ void V53A::do_repnc(uint8_t next)
 		case 0xad:  CLK(2); if (c) do { i_lodsw(); c--; } while (c>0 && !CF && m_icount>m_soft_icount); Wreg(CW)=c; break;
 		case 0xae:  CLK(2); if (c) do { i_scasb(); c--; } while (c>0 && !CF && m_icount>m_soft_icount); Wreg(CW)=c; break;
 		case 0xaf:  CLK(2); if (c) do { i_scasw(); c--; } while (c>0 && !CF && m_icount>m_soft_icount); Wreg(CW)=c; break;
-		default:    logerror("%06x: REPNC invalid\n",PC()); c = 0; (this->*s_nec_instruction[next])(); break;
+		default:    logerror("%06x: REPNC invalid\n",PC()); c = 0; V53_DISPATCH(next); break;
 	}
 	if (c && !CF) {
 		m_rep_ip = m_ip;
@@ -275,7 +275,7 @@ void V53A::do_repc(uint8_t next)
 		case 0xad:  CLK(2); if (c) do { i_lodsw(); c--; } while (c>0 && CF && m_icount>m_soft_icount); Wreg(CW)=c; break;
 		case 0xae:  CLK(2); if (c) do { i_scasb(); c--; } while (c>0 && CF && m_icount>m_soft_icount); Wreg(CW)=c; break;
 		case 0xaf:  CLK(2); if (c) do { i_scasw(); c--; } while (c>0 && CF && m_icount>m_soft_icount); Wreg(CW)=c; break;
-		default:    logerror("%06x: REPC invalid\n",PC()); c = 0; (this->*s_nec_instruction[next])(); break;
+		default:    logerror("%06x: REPC invalid\n",PC()); c = 0; V53_DISPATCH(next); break;
 	}
 	if (c && CF) {
 		m_rep_ip = m_ip;
@@ -303,7 +303,7 @@ void V53A::do_repne(uint8_t next)
 		case 0xad:  CLK(2); if (c) do { i_lodsw(); c--; } while (c>0 && m_icount>m_soft_icount); Wreg(CW)=c; break;
 		case 0xae:  CLK(2); if (c) do { i_scasb(); c--; } while (c>0 && !ZF && m_icount>m_soft_icount);    Wreg(CW)=c; break;
 		case 0xaf:  CLK(2); if (c) do { i_scasw(); c--; } while (c>0 && !ZF && m_icount>m_soft_icount);    Wreg(CW)=c; break;
-		default:    logerror("%06x: REPNE invalid\n",PC()); c = 0; (this->*s_nec_instruction[next])(); break;
+		default:    logerror("%06x: REPNE invalid\n",PC()); c = 0; V53_DISPATCH(next); break;
 	}
 	if (c && !(ZF && ((next & 0x86) == 0x86))) {
 		m_rep_ip = m_ip;
@@ -331,7 +331,7 @@ void V53A::do_repe(uint8_t next)
 		case 0xad:  CLK(2); if (c) do { i_lodsw(); c--; } while (c>0 && m_icount>m_soft_icount); Wreg(CW)=c; break;
 		case 0xae:  CLK(2); if (c) do { i_scasb(); c--; } while (c>0 && ZF && m_icount>m_soft_icount);    Wreg(CW)=c; break;
 		case 0xaf:  CLK(2); if (c) do { i_scasw(); c--; } while (c>0 && ZF && m_icount>m_soft_icount);    Wreg(CW)=c; break;
-		default:    logerror("%06x: REPE invalid\n",PC()); c = 0; (this->*s_nec_instruction[next])(); break;
+		default:    logerror("%06x: REPE invalid\n",PC()); c = 0; V53_DISPATCH(next); break;
 	}
 	if (c && !(!ZF && ((next & 0x86) == 0x86))) {
 		m_rep_ip = m_ip;
@@ -528,7 +528,7 @@ OP( 0x22, i_and_r8b  ) { DEF_r8b;   ANDB;   RegByte(ModRM)=dst;         CLKM(2,2
 OP( 0x23, i_and_r16w ) { DEF_r16w;  ANDW;   RegWord(ModRM)=dst;         CLKR(15,15,8,11,15,11,6,11,2,2,m_EA); }
 OP( 0x24, i_and_ald8 ) { DEF_ald8;  ANDB;   Breg(AL)=dst;           CLKS(4,4,2,5);                }
 OP( 0x25, i_and_axd16) { DEF_axd16; ANDW;   Wreg(AW)=dst;           CLKS(4,4,2,6);    }
-OP( 0x26, i_es       ) { m_seg_prefix=true;    m_prefix_base=Sreg(DS1)<<4;    CLK(2);     (this->*s_nec_instruction[fetchop()])(); m_seg_prefix=false; }
+OP( 0x26, i_es       ) { m_seg_prefix=true;    m_prefix_base=Sreg(DS1)<<4;    CLK(2);     V53_DISPATCH(fetchop()); m_seg_prefix=false; }
 OP( 0x27, i_daa      ) { decimal_adjust(false);                                  CLKS(3,3,2,9);    }
 
 OP( 0x28, i_sub_br8  ) { DEF_br8;   SUBB;   PutbackRMByte(ModRM,dst);   CLKM(2,2,2,2,16,16,7,11);        }
@@ -537,7 +537,7 @@ OP( 0x2a, i_sub_r8b  ) { DEF_r8b;   SUBB;   RegByte(ModRM)=dst;         CLKM(2,2
 OP( 0x2b, i_sub_r16w ) { DEF_r16w;  SUBW;   RegWord(ModRM)=dst;         CLKR(15,15,8,11,15,11,6,11,2,2,m_EA); }
 OP( 0x2c, i_sub_ald8 ) { DEF_ald8;  SUBB;   Breg(AL)=dst;           CLKS(4,4,2,5);                }
 OP( 0x2d, i_sub_axd16) { DEF_axd16; SUBW;   Wreg(AW)=dst;           CLKS(4,4,2,6);    }
-OP( 0x2e, i_cs       ) { m_seg_prefix=true;    m_prefix_base=Sreg(PS)<<4; CLK(2);     (this->*s_nec_instruction[fetchop()])(); m_seg_prefix=false; }
+OP( 0x2e, i_cs       ) { m_seg_prefix=true;    m_prefix_base=Sreg(PS)<<4; CLK(2);     V53_DISPATCH(fetchop()); m_seg_prefix=false; }
 OP( 0x2f, i_das      ) { decimal_adjust(true);                                CLKS(3,3,2,9);    }
 
 OP( 0x30, i_xor_br8  ) { DEF_br8;   XORB;   PutbackRMByte(ModRM,dst);   CLKM(2,2,2,2,16,16,7,11);        }
@@ -546,7 +546,7 @@ OP( 0x32, i_xor_r8b  ) { DEF_r8b;   XORB;   RegByte(ModRM)=dst;         CLKM(2,2
 OP( 0x33, i_xor_r16w ) { DEF_r16w;  XORW;   RegWord(ModRM)=dst;         CLKR(15,15,8,11,15,11,6,11,2,2,m_EA); }
 OP( 0x34, i_xor_ald8 ) { DEF_ald8;  XORB;   Breg(AL)=dst;           CLKS(4,4,2,5);                }
 OP( 0x35, i_xor_axd16) { DEF_axd16; XORW;   Wreg(AW)=dst;           CLKS(4,4,2,6);    }
-OP( 0x36, i_ss       ) { m_seg_prefix=true;    m_prefix_base=Sreg(SS)<<4; CLK(2);     (this->*s_nec_instruction[fetchop()])(); m_seg_prefix=false; }
+OP( 0x36, i_ss       ) { m_seg_prefix=true;    m_prefix_base=Sreg(SS)<<4; CLK(2);     V53_DISPATCH(fetchop()); m_seg_prefix=false; }
 OP( 0x37, i_aaa      ) { ascii_adjust(false);        CLKS(7,7,4,17);    }
 
 OP( 0x38, i_cmp_br8  ) { DEF_br8;   SUBB;                   CLKM(2,2,2,2,11,11,6,9); }
@@ -555,7 +555,7 @@ OP( 0x3a, i_cmp_r8b  ) { DEF_r8b;   SUBB;                   CLKM(2,2,2,2,11,11,6
 OP( 0x3b, i_cmp_r16w ) { DEF_r16w;  SUBW;                   CLKR(15,15,8,11,15,11,6,11,2,2,m_EA); }
 OP( 0x3c, i_cmp_ald8 ) { DEF_ald8;  SUBB;                   CLKS(4,4,2,5); }
 OP( 0x3d, i_cmp_axd16) { DEF_axd16; SUBW;                   CLKS(4,4,2,6);    }
-OP( 0x3e, i_ds       ) { m_seg_prefix=true;    m_prefix_base=Sreg(DS0)<<4;    CLK(2);     (this->*s_nec_instruction[fetchop()])(); m_seg_prefix=false; }
+OP( 0x3e, i_ds       ) { m_seg_prefix=true;    m_prefix_base=Sreg(DS0)<<4;    CLK(2);     V53_DISPATCH(fetchop()); m_seg_prefix=false; }
 OP( 0x3f, i_aas      ) { ascii_adjust(true);        CLKS(7,7,4,17);    }
 
 OP( 0x40, i_inc_ax  ) { IncWordReg(AW);                     CLK(2); }
@@ -732,7 +732,7 @@ OP( 0x8c, i_mov_wsreg ) { GetModRM;
 		default:   logerror("%06x: MOV Sreg - Invalid register\n",PC());
 	}
 }
-OP( 0x8d, i_lea       ) { uint16_t ModRM = fetch(); if (ModRM >= 0xc0) logerror("LDEA invalid mode %Xh\n", ModRM); else { (void)(this->*s_GetEA[ModRM])(); RegWord(ModRM)=m_EO; }  CLKS(4,4,2,5); }
+OP( 0x8d, i_lea       ) { uint16_t ModRM = fetch(); if (ModRM >= 0xc0) logerror("LDEA invalid mode %Xh\n", ModRM); else { (void)V53_GET_EA(ModRM); RegWord(ModRM)=m_EO; }  CLKS(4,4,2,5); }
 OP( 0x8e, i_mov_sregw ) { uint16_t src; GetModRM; src = GetRMWord(ModRM); CLKR(15,15,7,13,15,11,5,13,2,4,m_EA);
 	switch (ModRM & (has_v30_quirks() ? 0x18 : 0x38)) {
 		case 0x00: Sreg(DS1) = src; break; /* mov es,ew */

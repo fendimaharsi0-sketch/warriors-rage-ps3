@@ -1,0 +1,16 @@
+// HNG64 2D Sprite Quad Vertex Shader
+// inPos: (ndcX, ndcY, zNorm, 1.0)
+// inUV:  (u0..1 within 16x16 tile, v0..1 within 16x16 tile)
+// inDat: (code, colorBase, flags[bit0=4bpp, bit1=checkerboard], 0)
+void main(
+    float4 inPos : POSITION,
+    float2 inUV  : TEXCOORD0,
+    float4 inDat : TEXCOORD1,
+    out float4 outPos : POSITION,
+    out float2 outUV  : TEXCOORD0,
+    out float4 outDat : TEXCOORD1
+) {
+    outPos = inPos;
+    outUV  = inUV;
+    outDat = inDat;
+}

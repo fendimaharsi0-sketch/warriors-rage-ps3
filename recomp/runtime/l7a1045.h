@@ -27,9 +27,15 @@ public:
 
     // Generate `count` stereo samples (int32 accumulators, 16-bit range) into out[2*count].
     void generate(int32_t* out, int count);
+    // Advance only voice pos/frac/env/flt registers (no ROM reads, no filter, no mixing).
+    void advance_state_only(int count);
 
     // DMA timer (MAME: fires every 64 clocks = 8 output samples while DMA is started).
     bool dma_running() const { return (m_control >> 6) & 1; }
+    uint32_t take_spu_misses() { uint32_t m = m_spu_misses; m_spu_misses = 0; return m; }
+    void add_spu_misses(uint32_t m) { m_spu_misses += m; }
+    uint32_t take_ram_gen() { if (m_ram_dirty) { m_ram_gen++; m_ram_dirty = false; } return m_ram_gen; }
+    bool spu_active() const { return m_spu_active; }
 
 private:
     struct Voice {
@@ -52,6 +58,10 @@ private:
     uint64_t m_regs[REGS_PER_VOICE][NUM_VOICES] = {};
     std::vector<uint8_t> m_rom;     // 16 MB sample ROM ("l6028_rom" space)
     std::vector<uint8_t> m_ram;     // 128 KB sample RAM ("l6028" space)
+    uint32_t m_ram_gen = 1;
+    uint32_t m_spu_misses = 0;
+    bool m_ram_dirty = true;
+    bool m_spu_active = false;
 public:
     std::vector<uint8_t>& state_ram() { return m_ram; }   // for save states (sound.cpp)
 private:

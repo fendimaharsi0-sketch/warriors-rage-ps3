@@ -17,6 +17,14 @@ extern "C" {
 extern uint8_t* g_ram;                 // 16 MB main RAM
 #define HW_RAM_SIZE 0x01000000u
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define HW_BYTE_XOR 0u
+#define HW_HALF_XOR 0u
+#else
+#define HW_BYTE_XOR 3u
+#define HW_HALF_XOR 2u
+#endif
+
 uint32_t hw_read32(uint32_t vaddr);
 uint16_t hw_read16(uint32_t vaddr);
 uint8_t  hw_read8(uint32_t vaddr);
@@ -43,11 +51,11 @@ static inline uint32_t mem_r32(uint32_t a) {
 }
 static inline uint16_t mem_r16(uint32_t a) {
     int64_t o = hw_ram_offset(a);
-    return o >= 0 ? *(uint16_t*)(g_ram + (o ^ 2)) : hw_read16(a);
+    return o >= 0 ? *(uint16_t*)(g_ram + (o ^ HW_HALF_XOR)) : hw_read16(a);
 }
 static inline uint8_t mem_r8(uint32_t a) {
     int64_t o = hw_ram_offset(a);
-    return o >= 0 ? g_ram[o ^ 3] : hw_read8(a);
+    return o >= 0 ? g_ram[o ^ HW_BYTE_XOR] : hw_read8(a);
 }
 static inline void mem_w32(uint32_t a, uint32_t v) {
     int64_t o = hw_ram_offset(a);
@@ -55,11 +63,11 @@ static inline void mem_w32(uint32_t a, uint32_t v) {
 }
 static inline void mem_w16(uint32_t a, uint16_t v) {
     int64_t o = hw_ram_offset(a);
-    if (o >= 0) *(uint16_t*)(g_ram + (o ^ 2)) = v; else hw_write16(a, v);
+    if (o >= 0) *(uint16_t*)(g_ram + (o ^ HW_HALF_XOR)) = v; else hw_write16(a, v);
 }
 static inline void mem_w8(uint32_t a, uint8_t v) {
     int64_t o = hw_ram_offset(a);
-    if (o >= 0) g_ram[o ^ 3] = v; else hw_write8(a, v);
+    if (o >= 0) g_ram[o ^ HW_BYTE_XOR] = v; else hw_write8(a, v);
 }
 
 #ifdef __cplusplus

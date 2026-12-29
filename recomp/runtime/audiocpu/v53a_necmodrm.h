@@ -17,7 +17,7 @@ static struct {
 #define RegByte(ModRM) Breg(Mod_RM.reg.b[ModRM])
 
 #define GetRMWord(ModRM) \
-	((ModRM) >= 0xc0 ? Wreg(Mod_RM.RM.w[ModRM]) : ((this->*s_GetEA[ModRM])(), read_mem_word(m_EA)))
+	((ModRM) >= 0xc0 ? Wreg(Mod_RM.RM.w[ModRM]) : (V53_GET_EA(ModRM), read_mem_word(m_EA)))
 
 #define PutbackRMWord(ModRM,val)          \
 {                                         \
@@ -32,7 +32,7 @@ static struct {
 	if (ModRM >= 0xc0)                    \
 		Wreg(Mod_RM.RM.w[ModRM]) = val;   \
 	else {                                \
-		(this->*s_GetEA[ModRM])();        \
+		V53_GET_EA(ModRM);                \
 		write_mem_word(m_EA, val);        \
 	}                                     \
 }
@@ -43,21 +43,21 @@ static struct {
 	if (ModRM >= 0xc0)                    \
 		Wreg(Mod_RM.RM.w[ModRM]) = fetchword(); \
 	else {                                \
-		(this->*s_GetEA[ModRM])();        \
+		V53_GET_EA(ModRM);                \
 		val = fetchword();                \
 		write_mem_word(m_EA, val);        \
 	}                                     \
 }
 
 #define GetRMByte(ModRM) \
-	((ModRM) >= 0xc0 ? Breg(Mod_RM.RM.b[ModRM]) : read_mem_byte((this->*s_GetEA[ModRM])()))
+	((ModRM) >= 0xc0 ? Breg(Mod_RM.RM.b[ModRM]) : read_mem_byte(V53_GET_EA(ModRM)))
 
 #define PutRMByte(ModRM,val)              \
 {                                         \
 	if (ModRM >= 0xc0)                    \
 		Breg(Mod_RM.RM.b[ModRM]) = val;   \
 	else                                  \
-		write_mem_byte((this->*s_GetEA[ModRM])(), val); \
+		write_mem_byte(V53_GET_EA(ModRM), val); \
 }
 
 #define PutImmRMByte(ModRM)               \
@@ -65,7 +65,7 @@ static struct {
 	if (ModRM >= 0xc0)                    \
 		Breg(Mod_RM.RM.b[ModRM])=fetch(); \
 	else {                                \
-		(this->*s_GetEA[ModRM])();        \
+		V53_GET_EA(ModRM);                \
 		write_mem_byte(m_EA, fetch());    \
 	}                                     \
 }

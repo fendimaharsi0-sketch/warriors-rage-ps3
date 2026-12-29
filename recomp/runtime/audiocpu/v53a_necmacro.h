@@ -127,7 +127,7 @@
 		tmp=Breg(Mod_RM.RM.b[ModRM]);       \
 	}                                       \
 	else {                                  \
-		(this->*s_GetEA[ModRM])();          \
+		V53_GET_EA(ModRM);                  \
 		tmp=read_mem_byte(m_EA);            \
 	}
 
@@ -137,7 +137,7 @@
 		tmp=Wreg(Mod_RM.RM.w[ModRM]);       \
 	}                                       \
 	else {                                  \
-		(this->*s_GetEA[ModRM])();          \
+		V53_GET_EA(ModRM);                  \
 		tmp=read_mem_word(m_EA);            \
 	}
 

@@ -24,45 +24,106 @@
     (src) E0-E7
 *************************************************************************************************************/
 
+#include <array>
+
+struct Tlcs870PrefixDispatch {
+	using SrcFn = void (*)(Tlcs870*, uint8_t, uint8_t, uint16_t);
+	using RegFn = void (*)(Tlcs870*, uint8_t, uint8_t);
+	template <void (Tlcs870::*M)(uint8_t, uint8_t, uint16_t)>
+	static void call_src(Tlcs870* c, uint8_t a, uint8_t b, uint16_t addr) { (c->*M)(a, b, addr); }
+	template <void (Tlcs870::*M)(uint8_t, uint8_t)>
+	static void call_reg(Tlcs870* c, uint8_t a, uint8_t b) { (c->*M)(a, b); }
+
+	static constexpr std::array<SrcFn, 256> build_src() {
+		std::array<SrcFn, 256> t{};
+		for (int op = 0; op < 256; op++) t[op] = &call_src<&Tlcs870::do_e0_to_e7_oprand_illegal>;
+		t[0x08] = &call_src<&Tlcs870::do_ROLD_A_insrc>;
+		t[0x09] = &call_src<&Tlcs870::do_RORD_A_insrc>;
+		for (int op = 0x14; op <= 0x17; op++) t[op] = &call_src<&Tlcs870::do_LD_rr_insrc>;
+		t[0x20] = &call_src<&Tlcs870::do_INC_insrc>;
+		t[0x26] = &call_src<&Tlcs870::do_LD_inx_insrc>;
+		t[0x27] = &call_src<&Tlcs870::do_LD_inHL_insrc>;
+		t[0x28] = &call_src<&Tlcs870::do_DEC_insrc>;
+		t[0x2f] = &call_src<&Tlcs870::do_MCMP_insrc_n>;
+		t[0xfc] = &call_src<&Tlcs870::do_CALL_insrc>;
+		t[0xfe] = &call_src<&Tlcs870::do_JP_insrc>;
+		for (int op = 0x40; op <= 0x47; op++) t[op] = &call_src<&Tlcs870::do_SET_insrcbit>;
+		for (int op = 0x48; op <= 0x4f; op++) t[op] = &call_src<&Tlcs870::do_CLR_insrcbit>;
+		for (int op = 0x58; op <= 0x5f; op++) t[op] = &call_src<&Tlcs870::do_LD_r_insrc>;
+		for (int op = 0x60; op <= 0x67; op++) t[op] = &call_src<&Tlcs870::do_ALUOP_insrc_inHL>;
+		for (int op = 0x70; op <= 0x77; op++) t[op] = &call_src<&Tlcs870::do_ALUOP_insrc_n>;
+		for (int op = 0x78; op <= 0x7f; op++) t[op] = &call_src<&Tlcs870::do_ALUOP_A_insrc>;
+		for (int op = 0xa8; op <= 0xaf; op++) t[op] = &call_src<&Tlcs870::do_XCH_r_insrc>;
+		for (int op = 0xc0; op <= 0xc7; op++) t[op] = &call_src<&Tlcs870::do_CPL_insrcbit>;
+		for (int op = 0xc8; op <= 0xcf; op++) t[op] = &call_src<&Tlcs870::do_LD_insrcbit_CF>;
+		for (int op = 0xd0; op <= 0xd7; op++) t[op] = &call_src<&Tlcs870::do_XOR_CF_insrcbit>;
+		for (int op = 0xd8; op <= 0xdf; op++) t[op] = &call_src<&Tlcs870::do_LD_CF_insrcbit>;
+		return t;
+	}
+
+	static constexpr std::array<SrcFn, 256> build_dst() {
+		std::array<SrcFn, 256> t{};
+		for (int op = 0; op < 256; op++) t[op] = &call_src<&Tlcs870::do_f0_to_f7_oprand_illegal_opcode>;
+		for (int op = 0x10; op <= 0x13; op++) t[op] = &call_src<&Tlcs870::do_LD_indst_rr>;
+		t[0x2c] = &call_src<&Tlcs870::do_LD_indst_n>;
+		for (int op = 0x50; op <= 0x57; op++) t[op] = &call_src<&Tlcs870::do_LD_indst_r>;
+		return t;
+	}
+
+	static constexpr std::array<RegFn, 256> build_reg() {
+		std::array<RegFn, 256> t{};
+		for (int op = 0; op < 256; op++) t[op] = &call_reg<&Tlcs870::do_regprefixtype_oprand_illegal>;
+		t[0x01] = &call_reg<&Tlcs870::do_SWAP_g>;
+		t[0x02] = &call_reg<&Tlcs870::do_MUL_gg>;
+		t[0x03] = &call_reg<&Tlcs870::do_DIV_gg_C>;
+		t[0x04] = &call_reg<&Tlcs870::do_RETN>;
+		t[0x06] = &call_reg<&Tlcs870::do_POP_gg>;
+		t[0x07] = &call_reg<&Tlcs870::do_PUSH_gg>;
+		t[0x0a] = &call_reg<&Tlcs870::do_DAA_g>;
+		t[0x0b] = &call_reg<&Tlcs870::do_DAS_g>;
+		for (int op = 0x10; op <= 0x13; op++) t[op] = &call_reg<&Tlcs870::do_XCH_rr_gg>;
+		for (int op = 0x14; op <= 0x17; op++) t[op] = &call_reg<&Tlcs870::do_LD_rr_gg>;
+		t[0x1c] = &call_reg<&Tlcs870::do_SHLC_g>;
+		t[0x1d] = &call_reg<&Tlcs870::do_SHRC_g>;
+		t[0x1e] = &call_reg<&Tlcs870::do_ROLC_g>;
+		t[0x1f] = &call_reg<&Tlcs870::do_RORC_g>;
+		t[0x82] = t[0x83] = &call_reg<&Tlcs870::do_SET_inppbit>;
+		t[0x8a] = t[0x8b] = &call_reg<&Tlcs870::do_CLR_inppbit>;
+		t[0x92] = t[0x93] = &call_reg<&Tlcs870::do_CPL_inpp_indirectbit>;
+		t[0x9a] = t[0x9b] = &call_reg<&Tlcs870::do_LD_inpp_indirectbit_CF>;
+		t[0x9e] = t[0x9f] = &call_reg<&Tlcs870::do_LD_CF_inpp_indirectbit>;
+		t[0xfa] = &call_reg<&Tlcs870::do_LD_SP_gg>;
+		t[0xfb] = &call_reg<&Tlcs870::do_LD_gg_SP>;
+		t[0xfc] = &call_reg<&Tlcs870::do_CALL_gg>;
+		t[0xfe] = &call_reg<&Tlcs870::do_JP_gg>;
+		for (int op = 0x30; op <= 0x37; op++) t[op] = &call_reg<&Tlcs870::do_ALUOP_WA_gg>;
+		for (int op = 0x38; op <= 0x3f; op++) t[op] = &call_reg<&Tlcs870::do_ALUOP_gg_mn>;
+		for (int op = 0x40; op <= 0x47; op++) t[op] = &call_reg<&Tlcs870::do_SET_gbit>;
+		for (int op = 0x48; op <= 0x4f; op++) t[op] = &call_reg<&Tlcs870::do_CLR_gbit>;
+		for (int op = 0x58; op <= 0x5f; op++) t[op] = &call_reg<&Tlcs870::do_LD_r_g>;
+		for (int op = 0x60; op <= 0x67; op++) t[op] = &call_reg<&Tlcs870::do_ALUOP_A_g>;
+		for (int op = 0x68; op <= 0x6f; op++) t[op] = &call_reg<&Tlcs870::do_ALUOP_g_A>;
+		for (int op = 0x70; op <= 0x77; op++) t[op] = &call_reg<&Tlcs870::do_ALUOP_g_n>;
+		for (int op = 0xa8; op <= 0xaf; op++) t[op] = &call_reg<&Tlcs870::do_XCH_r_g>;
+		for (int op = 0xc0; op <= 0xc7; op++) t[op] = &call_reg<&Tlcs870::do_CPL_gbit>;
+		for (int op = 0xc8; op <= 0xcf; op++) t[op] = &call_reg<&Tlcs870::do_LD_gbit_CF>;
+		for (int op = 0xd0; op <= 0xd7; op++) t[op] = &call_reg<&Tlcs870::do_XOR_CF_gbit>;
+		for (int op = 0xd8; op <= 0xdf; op++) t[op] = &call_reg<&Tlcs870::do_LD_CF_gbit>;
+		return t;
+	}
+};
+
+static constexpr auto k_tlcs_src_ops = Tlcs870PrefixDispatch::build_src();
+static constexpr auto k_tlcs_dst_ops = Tlcs870PrefixDispatch::build_dst();
+static constexpr auto k_tlcs_reg_ops = Tlcs870PrefixDispatch::build_reg();
+
 void Tlcs870::do_srcprefixtype_opcode(uint8_t opbyte0)
 {
 	m_cycles = uint8_t(get_base_srcdst_cycles(opbyte0 & 0x7)); // base number of cycles from src prefix mode
-
-	uint16_t srcaddr;
-	if ((opbyte0 == 0xe0) || (opbyte0 == 0xe4))
-		srcaddr = get_addr((opbyte0 & 0x7), READ8());
-	else
-		srcaddr = get_addr((opbyte0 & 0x7), 0);
-
+	const uint16_t srcaddr = ((opbyte0 & 0x3) == 0) ? get_addr(opbyte0 & 0x7, READ8())
+	                                                : get_addr(opbyte0 & 0x7, 0);
 	const uint8_t opbyte1 = READ8();
-
-	switch (opbyte1)
-	{
-	case 0x08: do_ROLD_A_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x09: do_RORD_A_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x14: case 0x15: case 0x16: case 0x17: do_LD_rr_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x20: do_INC_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x26: do_LD_inx_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x27: do_LD_inHL_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x28: do_DEC_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0x2f: do_MCMP_insrc_n(opbyte0, opbyte1, srcaddr); break;
-	case 0xfc: do_CALL_insrc(opbyte0, opbyte1, srcaddr); break;
-	case 0xfe: do_JP_insrc(opbyte0, opbyte1, srcaddr); break;
-	default:
-		if (opbyte1 >= 0x40 && opbyte1 <= 0x47) do_SET_insrcbit(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0x48 && opbyte1 <= 0x4f) do_CLR_insrcbit(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0x58 && opbyte1 <= 0x5f) do_LD_r_insrc(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0x60 && opbyte1 <= 0x67) do_ALUOP_insrc_inHL(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0x70 && opbyte1 <= 0x77) do_ALUOP_insrc_n(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0x78 && opbyte1 <= 0x7f) do_ALUOP_A_insrc(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0xa8 && opbyte1 <= 0xaf) do_XCH_r_insrc(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0xc0 && opbyte1 <= 0xc7) do_CPL_insrcbit(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0xc8 && opbyte1 <= 0xcf) do_LD_insrcbit_CF(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0xd0 && opbyte1 <= 0xd7) do_XOR_CF_insrcbit(opbyte0, opbyte1, srcaddr);
-		else if (opbyte1 >= 0xd8 && opbyte1 <= 0xdf) do_LD_CF_insrcbit(opbyte0, opbyte1, srcaddr);
-		else do_e0_to_e7_oprand_illegal(opbyte0, opbyte1, srcaddr);
-		break;
-	}
+	k_tlcs_src_ops[opbyte1](this, opbyte0, opbyte1, srcaddr);
 }
 
 void Tlcs870::do_e0_to_e7_oprand_illegal(uint8_t opbyte0, uint8_t opbyte1, uint16_t srcaddr)
@@ -395,27 +456,15 @@ void Tlcs870::do_CLR_insrcbit(uint8_t, uint8_t opbyte1, uint16_t srcaddr) // CLR
 void Tlcs870::do_dstprefixtype_opcode(uint8_t opbyte0)
 {
 	m_cycles = uint8_t(get_base_srcdst_cycles(opbyte0 & 0x7));
-
-	uint16_t dstaddr;
-	if ((opbyte0 == 0xf0) || (opbyte0 == 0xf4))
-		dstaddr = get_addr((opbyte0 & 0x7), READ8());
-	else
-		dstaddr = get_addr((opbyte0 & 0x7), 0);
-
+	const uint16_t dstaddr = ((opbyte0 & 0x3) == 0) ? get_addr(opbyte0 & 0x7, READ8())
+	                                                : get_addr(opbyte0 & 0x7, 0);
 	const uint8_t opbyte1 = READ8();
 
 	// these are illegal prefixes for dst, undefined behavior at least (MAME then still executes the op)
-	if ((opbyte0 == 0xf1) || (opbyte0 == 0xf5))
+	if (__builtin_expect((opbyte0 & 0x3) == 1, 0))
 		do_f0_to_f7_oprand_illegal_opcode(opbyte0, opbyte1, dstaddr);
 
-	switch (opbyte1)
-	{
-	case 0x10: case 0x11: case 0x12: case 0x13: do_LD_indst_rr(opbyte0, opbyte1, dstaddr); break;
-	case 0x2c: do_LD_indst_n(opbyte0, opbyte1, dstaddr); break;
-	case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
-		do_LD_indst_r(opbyte0, opbyte1, dstaddr); break;
-	default: do_f0_to_f7_oprand_illegal_opcode(opbyte0, opbyte1, dstaddr); break;
-	}
+	k_tlcs_dst_ops[opbyte1](this, opbyte0, opbyte1, dstaddr);
 }
 
 void Tlcs870::do_f0_to_f7_oprand_illegal_opcode(uint8_t opbyte0, uint8_t opbyte1, uint16_t dstaddr)
@@ -457,49 +506,7 @@ void Tlcs870::do_LD_indst_r(uint8_t, uint8_t opbyte1, uint16_t dstaddr) // LD (d
 void Tlcs870::do_regprefixtype_opcode(uint8_t opbyte0)
 {
 	const uint8_t opbyte1 = READ8();
-
-	switch (opbyte1)
-	{
-	case 0x01: do_SWAP_g(opbyte0, opbyte1); break;
-	case 0x02: do_MUL_gg(opbyte0, opbyte1); break;
-	case 0x03: do_DIV_gg_C(opbyte0, opbyte1); break;
-	case 0x04: do_RETN(opbyte0, opbyte1); break;
-	case 0x06: do_POP_gg(opbyte0, opbyte1); break;
-	case 0x07: do_PUSH_gg(opbyte0, opbyte1); break;
-	case 0x0a: do_DAA_g(opbyte0, opbyte1); break;
-	case 0x0b: do_DAS_g(opbyte0, opbyte1); break;
-	case 0x10: case 0x11: case 0x12: case 0x13: do_XCH_rr_gg(opbyte0, opbyte1); break;
-	case 0x14: case 0x15: case 0x16: case 0x17: do_LD_rr_gg(opbyte0, opbyte1); break;
-	case 0x1c: do_SHLC_g(opbyte0, opbyte1); break;
-	case 0x1d: do_SHRC_g(opbyte0, opbyte1); break;
-	case 0x1e: do_ROLC_g(opbyte0, opbyte1); break;
-	case 0x1f: do_RORC_g(opbyte0, opbyte1); break;
-	case 0x82: case 0x83: do_SET_inppbit(opbyte0, opbyte1); break;
-	case 0x8a: case 0x8b: do_CLR_inppbit(opbyte0, opbyte1); break;
-	case 0x92: case 0x93: do_CPL_inpp_indirectbit(opbyte0, opbyte1); break;
-	case 0x9a: case 0x9b: do_LD_inpp_indirectbit_CF(opbyte0, opbyte1); break;
-	case 0x9e: case 0x9f: do_LD_CF_inpp_indirectbit(opbyte0, opbyte1); break;
-	case 0xfa: do_LD_SP_gg(opbyte0, opbyte1); break;
-	case 0xfb: do_LD_gg_SP(opbyte0, opbyte1); break;
-	case 0xfc: do_CALL_gg(opbyte0, opbyte1); break;
-	case 0xfe: do_JP_gg(opbyte0, opbyte1); break;
-	default:
-		if (opbyte1 >= 0x30 && opbyte1 <= 0x37) do_ALUOP_WA_gg(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x38 && opbyte1 <= 0x3f) do_ALUOP_gg_mn(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x40 && opbyte1 <= 0x47) do_SET_gbit(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x48 && opbyte1 <= 0x4f) do_CLR_gbit(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x58 && opbyte1 <= 0x5f) do_LD_r_g(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x60 && opbyte1 <= 0x67) do_ALUOP_A_g(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x68 && opbyte1 <= 0x6f) do_ALUOP_g_A(opbyte0, opbyte1);
-		else if (opbyte1 >= 0x70 && opbyte1 <= 0x77) do_ALUOP_g_n(opbyte0, opbyte1);
-		else if (opbyte1 >= 0xa8 && opbyte1 <= 0xaf) do_XCH_r_g(opbyte0, opbyte1);
-		else if (opbyte1 >= 0xc0 && opbyte1 <= 0xc7) do_CPL_gbit(opbyte0, opbyte1);
-		else if (opbyte1 >= 0xc8 && opbyte1 <= 0xcf) do_LD_gbit_CF(opbyte0, opbyte1);
-		else if (opbyte1 >= 0xd0 && opbyte1 <= 0xd7) do_XOR_CF_gbit(opbyte0, opbyte1);
-		else if (opbyte1 >= 0xd8 && opbyte1 <= 0xdf) do_LD_CF_gbit(opbyte0, opbyte1);
-		else do_regprefixtype_oprand_illegal(opbyte0, opbyte1);
-		break;
-	}
+	k_tlcs_reg_ops[opbyte1](this, opbyte0, opbyte1);
 }
 
 void Tlcs870::do_regprefixtype_oprand_illegal(uint8_t opbyte0, uint8_t opbyte1)

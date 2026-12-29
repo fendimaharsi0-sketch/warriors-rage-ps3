@@ -32,9 +32,21 @@ void do_break(uint32_t vram) {
 
 void pause_self(uint8_t* rdram) { (void)rdram; }
 
+#ifdef __PS3__
+extern "C" void ps3_mips_soft_reset(void);
+static void ps3_mips_reset_stub(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram; (void)ctx;
+    ps3_mips_soft_reset();
+}
+#endif
+
 // Function-pointer calls (jalr) find their target here.
 recomp_func_t* get_function(int32_t vram) {
     uint32_t v = (uint32_t)vram;
+#ifdef __PS3__
+    // Arcade Service/Test Menu EXIT jumps to the MIPS R4300i cold-reset vector (0xBFC00000).
+    if (v == 0xBFC00000u || v == 0x9FC00000u) return ps3_mips_reset_stub;
+#endif
     // The BIOS service block (BIOS 0x8000-0xBFFF) is reachable at several addresses: its
     // RAM copy at 0x80004000 (KSEG0) / 0xA0004000 (KSEG1), and the ROM itself at
     // 0x9FC08000 / 0xBFC08000. It's recompiled once, at 0x9FC08000.

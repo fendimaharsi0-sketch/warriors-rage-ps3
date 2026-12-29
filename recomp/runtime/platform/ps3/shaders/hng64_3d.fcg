@@ -1,0 +1,76 @@
+// HNG64 3D Hardware Fragment Shader (RSX NV40 / fp40) — optimized (zero divides, branchless pickByte)
+// texAtlas: 1024x4096 A8R8G8B8 linear (exact 16 MB linear texturerom.bin in RSX GDDR3 VRAM)
+// pal3d:    4096x16 A8R8G8B8 linear (16 brightness levels x 4096 entries)
+// inP0:     (pageBaseBytes, 0, scrollT, scrollS)
+// inP1:     (texMaskX, texMaskY, pageHoriz8, pageVert8)
+// inP2:     (isFlat, is4bpp, useSubPage, palOffset)
+// inP3:     (flatColorPalX, palBaseOffset, alphaVal, 0)
+
+float pickByte(float4 w, float lane) {
+    float4 m = float4(abs(float4(lane, lane, lane, lane) - float4(0.0, 1.0, 2.0, 3.0)) < 0.5);
+    return floor(dot(w.argb, m) * 255.0 + 0.5);
+}
+
+float4 main(
+    float4 inUV  : TEXCOORD0,
+    float4 inP0  : TEXCOORD1,
+    float4 inP1  : TEXCOORD2,
+    float4 inP2  : TEXCOORD3,
+    float4 inP3  : TEXCOORD4,
+    float4 inCol : COLOR0,
+    uniform sampler2D texAtlas : TEXUNIT0,
+    uniform sampler2D pal3d    : TEXUNIT1
+) : COLOR {
+    // Flat shaded polygon
+    if (inP2.x > 0.5) {
+        float4 fc = tex2D(pal3d, float2(inP3.x, 0.03125));
+        return float4(fc.rgb, inP3.z);
+    }
+
+    float pageBase = floor(inP0.x + 0.5);
+    float texS = inUV.x * 1024.0 + floor(inP0.w + 0.5);
+    float texT = inUV.y * 1024.0 + floor(inP0.z + 0.5);
+
+    if (inP2.z > 0.5) {
+        float mx = max(floor(inP1.x + 0.5), 1.0);
+        float my = max(floor(inP1.y + 0.5), 1.0);
+        texT = texT - floor(texT / mx) * mx + floor(inP1.z + 0.5);
+        texS = texS - floor(texS / my) * my + floor(inP1.w + 0.5);
+    }
+
+    // Wrap into 0..1023 (multiply by 1/1024 instead of divide)
+    float si = floor(frac(texS * 0.0009765625) * 1024.0);
+    float ti = floor(frac(texT * 0.0009765625) * 1024.0);
+
+    float byteOff;
+    float odd4 = 0.0;
+    if (inP2.y > 0.5) {
+        float halfT = floor(ti * 0.5);
+        odd4 = ti - halfT * 2.0;
+        byteOff = pageBase + si * 512.0 + halfT;
+    } else {
+        byteOff = pageBase + si * 1024.0 + ti;
+    }
+
+    float wIdx = floor(byteOff * 0.25);
+    float lane = byteOff - wIdx * 4.0;
+    float wy = floor(wIdx * 0.0009765625);
+    float wx = wIdx - wy * 1024.0;
+    float4 tWord = tex2D(texAtlas, float2((wx + 0.5) * 0.0009765625, (wy + 0.5) * 0.000244140625));
+    float byteVal = pickByte(tWord, lane);
+
+    float pen = byteVal;
+    if (inP2.y > 0.5) {
+        float hi = floor(byteVal * 0.0625);
+        float lo = byteVal - hi * 16.0;
+        pen = lerp(lo, hi, odd4);
+    }
+
+    if (pen < 0.5) discard;
+
+    float lightRow = clamp(floor(inCol.x * 16.0), 0.0, 15.0);
+    float palIdx = floor(inP2.w + 0.5) + pen;
+    palIdx = palIdx - floor(palIdx * 0.00048828125) * 2048.0 + floor(inP3.y + 0.5);
+    float4 c = tex2D(pal3d, float2((palIdx + 0.5) * 0.000244140625, (lightRow + 0.5) * 0.0625));
+    return float4(c.rgb, inP3.z);
+}

@@ -67,6 +67,9 @@ void Tlcs870::load_rom(const uint8_t* data, size_t size)
 
 void Tlcs870::logf(const char* fmt, ...)
 {
+#ifdef __SPU__
+	(void)fmt;
+#else
 	if (!log)
 		return;
 	char buf[256];
@@ -75,6 +78,7 @@ void Tlcs870::logf(const char* fmt, ...)
 	std::vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	log(buf);
+#endif
 }
 
 /*************************************************************************************************************
@@ -98,51 +102,7 @@ void Tlcs870::note_unmapped(bool write, uint32_t a)
 	logf("%04x: unmapped %s %04x", m_tmppc, write ? "write" : "read", a);
 }
 
-uint8_t Tlcs870::RM8(uint32_t a)
-{
-	a &= 0xffff;
-	if (a >= 0x8000)
-	{
-		if (a < 0xc000)
-			m_stats.rom_lo_access++;
-		return m_rom[a - 0x8000];
-	}
-	if (a < 0x0040)
-		return sfr_read(uint16_t(a));
-	if (a < 0x0240)
-		return m_intram[a - 0x40];
-	if (a >= 0x0f80 && a < 0x1000)
-		return m_dbr[a - 0x0f80];
-	note_unmapped(false, a);
-	return 0x00;
-}
-
-void Tlcs870::WM8(uint32_t a, uint8_t v)
-{
-	a &= 0xffff;
-	if (a >= 0x8000)
-	{
-		m_stats.rom_write++;
-		logf("%04x: write to ROM %04x = %02x", m_tmppc, a, v);
-		return;
-	}
-	if (a < 0x0040)
-	{
-		sfr_write(uint16_t(a), v);
-		return;
-	}
-	if (a < 0x0240)
-	{
-		m_intram[a - 0x40] = v;
-		return;
-	}
-	if (a >= 0x0f80 && a < 0x1000)
-	{
-		m_dbr[a - 0x0f80] = v;
-		return;
-	}
-	note_unmapped(true, a);
-}
+// RM8/WM8 are now inlined in tlcs870.h for zero cross-TU overhead on Cell SPU & PPU.
 
 uint8_t Tlcs870::peek(uint16_t a) const
 {
@@ -253,7 +213,11 @@ uint8_t Tlcs870::port_r(int n)
 {
 	if (m_read_input_port)
 	{
+#ifdef __SPU__
+		uint8_t v = spu_tlcs_port_in(n);
+#else
 		uint8_t v = port_in[n] ? port_in[n]() : 0xff;
+#endif
 		if (n == 2) v |= 0xf8; // 3-bit port
 		if (n == 5) v |= 0xe0; // 5-bit port
 		return v;
@@ -264,8 +228,12 @@ uint8_t Tlcs870::port_r(int n)
 void Tlcs870::port_w(int n, uint8_t data)
 {
 	m_port_out_latch[n] = data;
+#ifdef __SPU__
+	spu_tlcs_port_out(n, data);
+#else
 	if (port_out[n])
 		port_out[n](data);
+#endif
 }
 
 /*************************************************************************************************************
@@ -287,7 +255,10 @@ void Tlcs870::run_timers(uint64_t upto)
 			}
 		}
 		if (best < 0)
+		{
+			timer_recalc();
 			return;
+		}
 		const uint64_t saved = m_now;
 		m_now = when; // a timer that re-arms itself does so relative to its own expiry time
 		m_timer_deadline[best] = NEVER;
@@ -387,8 +358,12 @@ void Tlcs870::sio0_transmit_cb()
 			m_transfer_shiftreg[0] = m_dbr[0x70 + (m_transfer_pos[0] & 0x0f)]; // DBR 0x0ff0+
 
 		const int dataout = m_transfer_shiftreg[0] & 0x01;
+#ifndef __SPU__
 		if (serial_out[0])
 			serial_out[0](dataout);
+#else
+		(void)dataout;
+#endif
 
 		m_transfer_shiftreg[0] >>= 1;
 		m_transfer_shiftpos[0]++;
@@ -452,7 +427,11 @@ void Tlcs870::adccr_w(uint8_t data)
 {
 	m_ADCCR = data;
 	if (data & 0x40)
+#ifdef __SPU__
+		m_ADCDR = 0xff;
+#else
 		m_ADCDR = analog_in[data & 0x07] ? analog_in[data & 0x07]() : 0xff;
+#endif
 }
 
 /*
@@ -514,25 +493,13 @@ void Tlcs870::set_irq_line(int irqline, int state)
 
 void Tlcs870::check_interrupts()
 {
-	// priority 0-2 are non-maskable, and should have already been processed before we get here
-	for (int priority = 0; priority <= 15; priority++)
-	{
-		if (priority >= 3) // only priorities 0,1,2 are non-maskable
-		{
-			if (!(m_EIR & 1))
-				continue; // maskable interrupts are disabled
-
-			if (m_IL & (1 << priority))
-			{
-				take_interrupt(priority);
-				return;
-			}
-		}
-		else
-		{
-			// TODO (MAME): handle non-maskable here
-		}
-	}
+	// priority 0-2 are non-maskable (ignored in MAME); priority 3..15 test IMF (EIR bit 0)
+	if (!(m_EIR & 1))
+		return;
+	const uint16_t pending = m_IL & 0xfff8u;
+	if (!pending)
+		return;
+	take_interrupt(__builtin_ctz(pending));
 }
 
 void Tlcs870::take_interrupt(int priority)
@@ -541,13 +508,13 @@ void Tlcs870::take_interrupt(int priority)
 	m_EIR &= ~1;
 	m_stats.interrupts_taken++;
 
-	const uint16_t vector = RM16(0xffe0 + ((15 - priority) * 2));
+	const uint16_t irq_vec = RM16(0xffe0 + ((15 - priority) * 2));
 
 	WM8(m_sp, get_PSW());
 	WM16(m_sp - 2, uint16_t(m_addr));
 	m_sp -= 3;
 
-	m_pc = vector;
+	m_pc = irq_vec;
 }
 
 /*************************************************************************************************************
@@ -562,7 +529,12 @@ int Tlcs870::run(int cycles)
 	int executed = 0;
 	while (executed < cycles)
 	{
+#if defined(__PS3__) || defined(__SPU__)
+		if (__builtin_expect((m_EIR & 1) && (m_IL & 0xfff8u), 0))
+			take_interrupt(__builtin_ctz(m_IL & 0xfff8u));
+#else
 		check_interrupts();
+#endif
 
 		m_prvpc = m_pc;
 
@@ -574,7 +546,7 @@ int Tlcs870::run(int cycles)
 		m_pc = m_addr;
 
 		int c = m_cycles;
-		if (!c)
+		if (__builtin_expect(!c, 0))
 		{
 			// MAME: fatalerror("m_cycles == 0 after PC %04x\n", m_tmppc);
 			m_stats.zero_cycle_instr++;
@@ -585,7 +557,12 @@ int Tlcs870::run(int cycles)
 		executed += c;
 		m_total_cycles += c;
 		m_now = m_total_cycles;
+#if defined(__PS3__) || defined(__SPU__)
+		if (__builtin_expect(m_now >= m_next_timer, 0))
+			run_timers(m_now);
+#else
 		run_timers(m_now);
+#endif
 	}
 	return executed;
 }
@@ -656,5 +633,6 @@ void Tlcs870::reset()
 
 	for (auto& d : m_timer_deadline)
 		d = NEVER;
+	m_next_timer = NEVER;
 	m_now = m_total_cycles;
 }

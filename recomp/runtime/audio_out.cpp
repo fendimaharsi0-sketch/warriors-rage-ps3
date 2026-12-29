@@ -15,6 +15,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#elif defined(__PS3__)
+#include "platform/ps3/ps3_audio.h"
 #endif
 
 namespace {
@@ -87,6 +89,8 @@ void audio_out_init(int sample_rate, bool play, const char* wav_path) {
             fprintf(stderr, "[audio] no audio device; continuing silently\n");
         }
     }
+#elif defined(__PS3__)
+    ps3_audio_init(sample_rate, play);
 #endif
 }
 
@@ -99,6 +103,8 @@ void audio_out_push(const int16_t* s, int frames) {
         submit(g_pending.data(), CHUNK_FRAMES);
         g_pending.erase(g_pending.begin(), g_pending.begin() + CHUNK_FRAMES * 2);
     }
+#elif defined(__PS3__)
+    ps3_audio_push(s, frames);
 #endif
 }
 
@@ -108,12 +114,17 @@ void audio_out_pause(bool on) {
     if (!g_wo) return;
     if (on) waveOutPause(g_wo);
     else waveOutRestart(g_wo);
+#elif defined(__PS3__)
+    ps3_audio_pause(on);
 #else
     (void)on;
 #endif
 }
 
 void audio_out_close(void) {
+#ifdef __PS3__
+    ps3_audio_close();
+#endif
     if (g_wav) {
         fseek(g_wav, 0, SEEK_SET);
         wav_header(g_wav, g_wav_frames);

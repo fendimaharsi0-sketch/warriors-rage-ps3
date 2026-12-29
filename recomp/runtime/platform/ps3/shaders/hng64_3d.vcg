@@ -1,0 +1,27 @@
+// HNG64 3D Hardware Vertex Shader (RSX NV40 / vp40)
+// Per-triangle parameters are forwarded via TEXCOORD1..4 so triangles sharing
+// (scissor, blend) can be batched in a single DrawVertexArray with zero FP patching!
+void main(
+    float4 inPos : POSITION,
+    float4 inUV  : TEXCOORD0,
+    float4 inP0  : TEXCOORD1,
+    float4 inP1  : TEXCOORD2,
+    float4 inP2  : TEXCOORD3,
+    float4 inP3  : TEXCOORD4,
+    float4 inCol : COLOR0,
+    out float4 outPos : POSITION,
+    out float4 outUV  : TEXCOORD0,
+    out float4 outP0  : TEXCOORD1,
+    out float4 outP1  : TEXCOORD2,
+    out float4 outP2  : TEXCOORD3,
+    out float4 outP3  : TEXCOORD4,
+    out float4 outCol : COLOR0
+) {
+    outPos = inPos;
+    outUV  = inUV;
+    outP0  = inP0;
+    outP1  = inP1;
+    outP2  = inP2;
+    outP3  = inP3;
+    outCol = inCol;
+}

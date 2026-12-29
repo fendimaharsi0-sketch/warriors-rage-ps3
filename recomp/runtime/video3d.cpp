@@ -9,6 +9,12 @@
 #include "video.h"
 #include "hd3d.h"
 #include "savestate.h"
+#ifdef __PS3__
+#include "platform/ps3/ps3_log.h"
+#include "platform/ps3/ps3_rsx.h"
+#include "platform/ps3/ps3_spu_v3d.h"
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +31,9 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int16_t 
 
 std::vector<u8> m_texturerom;   // 16 MB: 16 pages of 1024x1024 8-bit texels
 std::vector<u16> m_vertsrom;    // vt01/vt02/vt03 interleaved 16-bit words
+#ifdef __PS3__
+static u16* g_vertsrom_aligned = nullptr;
+#endif
 float g_depth_buffer_3d[512 * 512];
 
 struct polyVert {
@@ -54,7 +63,9 @@ struct polygon {
 const float HD_WIDE_CLIP = 4.0f;
 
 const int HNG64_MAX_POLYGONS = 10000;
+#ifndef __PS3__
 std::vector<polygon> m_polys(HNG64_MAX_POLYGONS);
+#endif
 
 // 3D state
 u16 m_texturescrollx = 0, m_texturescrolly = 0, m_paletteState3d = 0;
@@ -68,6 +79,33 @@ u32 m_dl_upload = 0;
 int g_view_left = 0, g_view_right = 512, g_view_top = 0, g_view_bottom = 512;
 // Image offset in buffer pixels, from projection packet words 1-2 (0 except on "how to play").
 float g_view_offx = 0.0f, g_view_offy = 0.0f;
+
+// Widescreen arena detection (ported from ReSho64-2 video3d.cpp):
+// Samurai Shodown 64: Warriors Rage arenas are fully 3D (no perspective floor tilemap),
+// so fights are detected by their shifted full-size camera window (win_t + win_b >= 176)
+// with polygons actually drawn through it.
+static int g_arena_window = 0;               // 0=non-full, 1=centered, 2=shifted arena
+static uint32_t g_arena_frame = 0xF0000000u;
+static bool g_arena_latched = false;
+static uint32_t g_last3d_frame = 0xF0000000u;
+
+static inline void arena_update_window(const u16* packet) {
+    const int win_r = s16(packet[10]), win_l = s16(packet[11]), win_t = s16(packet[12]), win_b = s16(packet[13]);
+    const bool screen_sized = (win_r - win_l == 512) && (win_t - win_b == 448);
+    g_arena_window = !screen_sized ? 0 : (win_t + win_b >= 176) ? 2 : 1;
+}
+
+static inline void arena_polygon(void) {
+    const uint32_t now = hw_frame_number();
+    if (now - g_last3d_frame > 8) g_arena_latched = false;
+    g_last3d_frame = now;
+    if (g_arena_window == 2) g_arena_latched = true;
+    if (g_arena_window == 2 || (g_arena_window == 1 && g_arena_latched)) g_arena_frame = now;
+}
+
+extern "C" bool video3d_arena(void) {
+    return (hw_frame_number() - g_arena_frame) <= 4;
+}
 
 // Triangles recorded for the high-resolution renderer (hd3d.h), cleared with the 3D buffer.
 std::vector<HdTri> g_hd_tris;
@@ -103,6 +141,18 @@ void normalize(float* x) {
     const double l = sqrt((double)x[0] * x[0] + (double)x[1] * x[1] + (double)x[2] * x[2]);
     x[0] = float(x[0] / l); x[1] = float(x[1] / l); x[2] = float(x[2] / l);
 }
+
+static inline float fast_recip(float x) {
+    return 1.0f / x;
+}
+
+static inline float fast_rsqrt(float x) {
+    return 1.0f / sqrtf(x);
+}
+
+#ifdef __PS3__
+extern "C" Ps3Rsx3dTri* ps3_rsx_3d_alloc_tri(void);
+#endif
 
 // ---- clipping (MAME poly.h frustum_clip_*) ------------------------------------------------------
 struct ClipVert { float x, y, z, w; float p[5]; };
@@ -287,6 +337,10 @@ void render_triangle(const RVert& _v1, const RVert& _v2, const RVert& _v3, const
 // Record a polygon (as a fan) for the high-resolution renderer: its wide-clipped copy, with the
 // same order and clip rectangle as the software rasteriser uses.
 void record_hd(const polygon* p) {
+#ifdef __PS3__
+    (void)p;
+    return;
+#else
     if (p->hdn < 3 || g_hd_tris.size() > 200000) return;
     for (int j = 1; j < p->hdn - 1; j++) {
         HdTri t{};
@@ -300,9 +354,43 @@ void record_hd(const polygon* p) {
         t.clip_r = (int16_t)g_view_right; t.clip_b = (int16_t)g_view_bottom;
         g_hd_tris.push_back(t);
     }
+#endif
 }
 
 void drawShaded(polygon* p) {
+#ifdef __PS3__
+    if (p->n < 3) return;
+    for (int j = 1; j < p->n - 1; j++) {
+        Ps3Rsx3dTri t{};
+        const polyVert* src[3] = {&p->vert[0], &p->vert[j], &p->vert[j + 1]};
+        for (int k = 0; k < 3; k++) {
+            t.v[k].x = src[k]->clipCoords[0];
+            t.v[k].y = src[k]->clipCoords[1];
+            t.v[k].z = src[k]->clipCoords[2];
+            t.v[k].w = src[k]->clipCoords[3];
+            t.v[k].s = src[k]->texCoords[0];
+            t.v[k].t = src[k]->texCoords[1];
+            t.v[k].light = src[k]->light;
+        }
+        t.flat = p->flatShade ? 1 : 0;
+        t.tex4bpp = p->tex4bpp;
+        t.texIndex = p->texIndex;
+        t.blend = p->blend ? 1 : 0;
+        t.texPageSmall = p->texPageSmall;
+        t.colorIndex = p->colorIndex;
+        t.palOffset = p->palOffset;
+        t.texscrollx = p->texscrollx;
+        t.texscrolly = p->texscrolly;
+        t.tex_mask_x = p->tex_mask_x;
+        t.tex_mask_y = p->tex_mask_y;
+        t.clip_l = (int16_t)g_view_left;
+        t.clip_t = (int16_t)g_view_top;
+        t.clip_r = (int16_t)g_view_right;
+        t.clip_b = (int16_t)g_view_bottom;
+        ps3_rsx_3d_push_tri(t);
+    }
+    return;
+#else
     record_hd(p);
     RenderData rd{p->tex4bpp, p->texIndex, p->texPageSmall, p->palOffset, p->colorIndex, p->blend,
                   p->texscrollx, p->texscrolly, p->tex_mask_x, p->tex_mask_y};
@@ -331,6 +419,7 @@ void drawShaded(polygon* p) {
             render_triangle<7, true>(v[0], v[1], v[2], rd);
         }
     }
+#endif
 }
 
 // ---- display list commands -------------------------------------------------------------------------
@@ -376,6 +465,7 @@ void setCameraProjectionMatrix(const u16* packet) {
     // frame compared with hardware footage. For full-screen windows (words 1-2 = 0) this is
     // identical to MAME.
     const int win_r = s16(packet[10]), win_l = s16(packet[11]), win_t = s16(packet[12]), win_b = s16(packet[13]);
+    arena_update_window(packet);
     const bool full_screen = win_l == -256 && win_r == 256 && win_t == 224 && win_b == -224;
     const bool sane = win_r > win_l && win_t > win_b;
     // Warriors Rage (sams64_2): a full-size window (512 x 448) that is shifted up (top 0x156, bottom -0x6A in fights):
@@ -429,12 +519,51 @@ void recoverStandardVerts(polygon& currentPoly, int m, const u16* chunkOffset_ve
 uint64_t g_bad_geometry = 0;
 
 void recoverPolygonBlock(const u16* packet, int& numPolys) {
+    arena_polygon();
     float objectMatrix[16];
     setIdentity(objectMatrix);
     objectMatrix[8] = uToF(packet[7]); objectMatrix[4] = uToF(packet[8]); objectMatrix[0] = uToF(packet[9]); objectMatrix[3] = 0.0f;
     objectMatrix[9] = uToF(packet[10]); objectMatrix[5] = uToF(packet[11]); objectMatrix[1] = uToF(packet[12]); objectMatrix[7] = 0.0f;
     objectMatrix[10] = uToF(packet[13]); objectMatrix[6] = uToF(packet[14]); objectMatrix[2] = uToF(packet[15]); objectMatrix[11] = 0.0f;
     objectMatrix[12] = uToF(packet[4]); objectMatrix[13] = uToF(packet[5]); objectMatrix[14] = uToF(packet[6]); objectMatrix[15] = 1.0f;
+
+    // Hoist per-block matrices & normalized light vector outside the polygon loop (huge PS3 speedup!)
+    setIdentity(m_modelViewMatrix);
+    if ((m_dl_upload >> 10) & 1) matmul4(m_modelViewMatrix, m_modelViewMatrix, m_cameraMatrix);
+    matmul4(m_modelViewMatrix, m_modelViewMatrix, objectMatrix);
+    float mvpMatrix[16];
+    matmul4(mvpMatrix, m_projectionMatrix, m_modelViewMatrix);
+    const bool do_light = (packet[1] & 0x0008) && (m_lightStrength > 0.0f);
+    if (do_light) {
+        const float lv_len2 = m_lightVector[0] * m_lightVector[0] + m_lightVector[1] * m_lightVector[1] + m_lightVector[2] * m_lightVector[2];
+        if (lv_len2 > 1e-12f) {
+            const float inv = 1.0f / sqrtf(lv_len2);
+            m_lightVector[0] *= inv; m_lightVector[1] *= inv; m_lightVector[2] *= inv;
+        }
+    }
+    const bool do_cull = (packet[1] & 0x0010) != 0;
+    const float light_scale = m_lightStrength * 16384.0f;
+
+#ifdef __PS3__
+    // Hoist all 16 texture wrap masks once per polygon block (eliminates ~6,000 hw_phys_words calls/f!)
+    u16 wrap_mask[32];
+    const uint32_t* wrap_words = hw_phys_words(0x30000010);
+    for (int i = 0; i < 8; i++) {
+        const u32 w = wrap_words[i];
+        wrap_mask[i * 4 + 0] = (u16)(1u << ((w >> 24) & 0xff));
+        wrap_mask[i * 4 + 1] = (u16)(1u << ((w >> 16) & 0xff));
+        wrap_mask[i * 4 + 2] = (u16)(1u << ((w >> 8) & 0xff));
+        wrap_mask[i * 4 + 3] = (u16)(1u << (w & 0xff));
+    }
+    const bool use_texscroll = (packet[1] & 0x0080) != 0;
+    const bool use_palstate = (packet[1] & 0x0100) != 0;
+    const u32 palstate_or = ((m_paletteState3d >> 8) & 0x3fu) * 0x80u;
+    const float lv0 = m_lightVector[0], lv1 = m_lightVector[1], lv2 = m_lightVector[2];
+    // Inline L1-resident working state instead of 10 MB m_polys[] + 1 KB lastPoly memcpy per polygon!
+    polygon currentPoly;
+    polyVert prev_v0{}, prev_v2{};
+    float prev_fn[4] = {};
+#endif
 
     const u32 threeDOffset = (u32(packet[2]) << 16) | u32(packet[3]);
     if ((uint64_t)threeDOffset * 3 + 21 > m_vertsrom.size()) { g_bad_geometry++; return; }
@@ -448,7 +577,9 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
     size[2] = threeDPointer[9]; size[3] = threeDPointer[10];
     for (auto& a : address) a |= (megaOffset << 16);
 
+#ifndef __PS3__
     polygon lastPoly;
+#endif
     for (int k = 0; k < 4; k++) {
         if ((uint64_t)address[k] * 3 >= m_vertsrom.size()) { g_bad_geometry++; continue; }
         const u16* chunkOffset = &m_vertsrom[(size_t)address[k] * 3];
@@ -458,6 +589,22 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
             const u8 chunkType = chunkOffset[0] & 0x00ff;
             if (chunkOffset[0] & 0xff00) continue;   // MAME: "Weird!" (note: does not advance either)
 
+#ifdef __PS3__
+            const u16 c1 = chunkOffset[1];
+            currentPoly.tex4bpp = (c1 & 0x1000) ? 1 : 0;
+            currentPoly.texPageSmall = chunkOffset[2];
+            currentPoly.texIndex = c1 & 0x000f;
+            currentPoly.tex_mask_x = wrap_mask[currentPoly.texIndex * 2 + 0];
+            currentPoly.tex_mask_y = wrap_mask[currentPoly.texIndex * 2 + 1];
+            currentPoly.flatShade = !(c1 & 0x8000);
+            currentPoly.blend = (c1 & 0x4000) != 0;
+            u32 pal_val = (u32)((c1 & 0x0ff0) >> 4) << 3;
+            if (use_palstate) pal_val |= palstate_or;
+            currentPoly.palOffset = pal_val;
+            if (use_texscroll) { currentPoly.texscrollx = m_texturescrollx; currentPoly.texscrolly = m_texturescrolly; }
+            else { currentPoly.texscrollx = 0; currentPoly.texscrolly = 0; }
+            bool shared_normal = false;
+#else
             polygon& currentPoly = m_polys[numPolys];
             currentPoly.tex4bpp = (chunkOffset[1] & 0x1000) ? 1 : 0;
             currentPoly.texPageSmall = chunkOffset[2];
@@ -474,6 +621,7 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
             if (chunkOffset[1] & 0x4000) currentPoly.blend = true;
             if (packet[1] & 0x0080) { currentPoly.texscrollx = m_texturescrollx; currentPoly.texscrolly = m_texturescrolly; }
             else { currentPoly.texscrollx = 0; currentPoly.texscrolly = 0; }
+#endif
 
             int chunkLength = 0, counter = 3;
             switch (chunkType) {
@@ -496,11 +644,19 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
                 currentPoly.vert[0].normal[3] = currentPoly.vert[1].normal[3] = currentPoly.vert[2].normal[3] = 0.0f;
                 for (int c = 0; c < 3; c++) currentPoly.faceNormal[c] = currentPoly.vert[2].normal[c];
                 currentPoly.faceNormal[3] = 0.0f;
+#ifdef __PS3__
+                shared_normal = true;
+#endif
                 chunkLength = counter;
                 break;
             case 0x87: case 0x97: case 0xd7: case 0xc7:   // 1 vertex (strip), UVs & normals, face normal
+#ifdef __PS3__
+                currentPoly.vert[1] = prev_v0;
+                currentPoly.vert[2] = prev_v2;
+#else
                 currentPoly.vert[1] = lastPoly.vert[0];
                 currentPoly.vert[2] = lastPoly.vert[2];
+#endif
                 recoverStandardVerts(currentPoly, 0, chunkOffset, counter, packet);
                 for (int c = 0; c < 3; c++) currentPoly.vert[0].normal[c] = uToF(chunkOffset[counter++]);
                 currentPoly.vert[0].normal[3] = 0.0f;
@@ -509,10 +665,17 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
                 chunkLength = counter;
                 break;
             case 0x86: case 0x96: case 0xb6: case 0xc6: case 0xd6:   // 1 vertex (strip), UVs
+#ifdef __PS3__
+                currentPoly.vert[1] = prev_v0;
+                currentPoly.vert[2] = prev_v2;
+                recoverStandardVerts(currentPoly, 0, chunkOffset, counter, packet);
+                for (int c = 0; c < 4; c++) { currentPoly.vert[0].normal[c] = prev_fn[c]; currentPoly.faceNormal[c] = prev_fn[c]; }
+#else
                 currentPoly.vert[1] = lastPoly.vert[0];
                 currentPoly.vert[2] = lastPoly.vert[2];
                 recoverStandardVerts(currentPoly, 0, chunkOffset, counter, packet);
                 for (int c = 0; c < 4; c++) { currentPoly.vert[0].normal[c] = lastPoly.faceNormal[c]; currentPoly.faceNormal[c] = lastPoly.faceNormal[c]; }
+#endif
                 counter += 3;
                 chunkLength = counter;
                 break;
@@ -523,6 +686,138 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
 
             currentPoly.visible = true;
             currentPoly.hdn = 0;
+#ifdef __PS3__
+            prev_v0 = currentPoly.vert[0];
+            prev_v2 = currentPoly.vert[2];
+            prev_fn[0] = currentPoly.faceNormal[0]; prev_fn[1] = currentPoly.faceNormal[1];
+            prev_fn[2] = currentPoly.faceNormal[2]; prev_fn[3] = currentPoly.faceNormal[3];
+
+            // Culling BEFORE lighting skips ~50% of all vecmatmul + sqrtf work!
+            const float wx0 = currentPoly.vert[0].worldCoords[0];
+            const float wy0 = currentPoly.vert[0].worldCoords[1];
+            const float wz0 = currentPoly.vert[0].worldCoords[2];
+            const float crz = wx0 * m_modelViewMatrix[2] + wy0 * m_modelViewMatrix[6] + wz0 * m_modelViewMatrix[10] + m_modelViewMatrix[14];
+            if (crz > 0.0f) {
+                currentPoly.visible = false;
+            } else if (do_cull) {
+                const float crx = wx0 * m_modelViewMatrix[0] + wy0 * m_modelViewMatrix[4] + wz0 * m_modelViewMatrix[8]  + m_modelViewMatrix[12];
+                const float cry = wx0 * m_modelViewMatrix[1] + wy0 * m_modelViewMatrix[5] + wz0 * m_modelViewMatrix[9]  + m_modelViewMatrix[13];
+                const float fnx = currentPoly.faceNormal[0], fny = currentPoly.faceNormal[1], fnz = currentPoly.faceNormal[2];
+                const float cnx = fnx * m_modelViewMatrix[0] + fny * m_modelViewMatrix[4] + fnz * m_modelViewMatrix[8];
+                const float cny = fnx * m_modelViewMatrix[1] + fny * m_modelViewMatrix[5] + fnz * m_modelViewMatrix[9];
+                const float cnz = fnx * m_modelViewMatrix[2] + fny * m_modelViewMatrix[6] + fnz * m_modelViewMatrix[10];
+                currentPoly.visible = (crx * cnx + cry * cny + crz * cnz) < 0.0f;
+            }
+
+            if (currentPoly.visible) {
+                if (do_light) {
+                    const int n_lit = shared_normal ? 1 : 3;
+                    for (int v = 0; v < n_lit; v++) {
+                        const float nx = currentPoly.vert[v].normal[0];
+                        const float ny = currentPoly.vert[v].normal[1];
+                        const float nz = currentPoly.vert[v].normal[2];
+                        const float tx = nx * objectMatrix[0] + ny * objectMatrix[4] + nz * objectMatrix[8];
+                        const float ty = nx * objectMatrix[1] + ny * objectMatrix[5] + nz * objectMatrix[9];
+                        const float tz = nx * objectMatrix[2] + ny * objectMatrix[6] + nz * objectMatrix[10];
+                        const float len2 = tx * tx + ty * ty + tz * tz;
+                        float intensity = 0.0f;
+                        if (len2 > 1e-12f) {
+                            const float inv = fast_rsqrt(len2);
+                            intensity = -(tx * lv0 + ty * lv1 + tz * lv2) * inv;
+                            if (intensity > 0.0f) {
+                                intensity *= light_scale;
+                                if (intensity >= 255.0f) intensity = 255.0f;
+                            } else intensity = 0.0f;
+                        }
+                        currentPoly.vert[v].light = intensity;
+                    }
+                    if (shared_normal) {
+                        currentPoly.vert[1].light = currentPoly.vert[0].light;
+                        currentPoly.vert[2].light = currentPoly.vert[0].light;
+                    }
+                } else {
+                    currentPoly.vert[0].light = currentPoly.vert[1].light = currentPoly.vert[2].light = 0.0f;
+                }
+
+                // Inline MVP transform + trivial reject directly!
+                const int pn = currentPoly.n;
+                float ccx[3], ccy[3], ccz[3], ccw[3];
+                bool need_w_clip = false;
+                for (int m = 0; m < pn; m++) {
+                    const float x = currentPoly.vert[m].worldCoords[0];
+                    const float y = currentPoly.vert[m].worldCoords[1];
+                    const float z = currentPoly.vert[m].worldCoords[2];
+                    ccx[m] = x * mvpMatrix[0] + y * mvpMatrix[4] + z * mvpMatrix[8]  + mvpMatrix[12];
+                    ccy[m] = x * mvpMatrix[1] + y * mvpMatrix[5] + z * mvpMatrix[9]  + mvpMatrix[13];
+                    ccz[m] = x * mvpMatrix[2] + y * mvpMatrix[6] + z * mvpMatrix[10] + mvpMatrix[14];
+                    ccw[m] = x * mvpMatrix[3] + y * mvpMatrix[7] + z * mvpMatrix[11] + mvpMatrix[15];
+                    if (ccw[m] < 0.000001f) need_w_clip = true;
+                }
+
+                if (__builtin_expect(!need_w_clip, 1) && pn == 3) {
+                    const float xw0 = ccw[0] * 1.35f, xw1 = ccw[1] * 1.35f, xw2 = ccw[2] * 1.35f;
+                    const bool out_l = (ccx[0] < -xw0) && (ccx[1] < -xw1) && (ccx[2] < -xw2);
+                    const bool out_r = (ccx[0] >  xw0) && (ccx[1] >  xw1) && (ccx[2] >  xw2);
+                    const bool out_b = (ccy[0] < -ccw[0]) && (ccy[1] < -ccw[1]) && (ccy[2] < -ccw[2]);
+                    const bool out_t = (ccy[0] >  ccw[0]) && (ccy[1] >  ccw[1]) && (ccy[2] >  ccw[2]);
+                    const bool out_n = (ccz[0] < -ccw[0]) && (ccz[1] < -ccw[1]) && (ccz[2] < -ccw[2]);
+                    const bool out_f = (ccz[0] >  ccw[0]) && (ccz[1] >  ccw[1]) && (ccz[2] >  ccw[2]);
+                    if (!(out_l || out_r || out_b || out_t || out_n || out_f)) {
+                        Ps3Rsx3dTri* tp = ps3_rsx_3d_alloc_tri();
+                        if (tp) {
+                            Ps3Rsx3dTri& t = *tp;
+                            for (int m = 0; m < 3; m++) {
+                                const float ndw = ccw[m];
+                                const float invw = fast_recip(ndw);
+                                t.v[m].x = (ccx[m] * invw + 1.0f) * 256.0f + g_view_offx;
+                                t.v[m].y = 512.0f - (ccy[m] * invw + 1.0f) * 256.0f + g_view_offy;
+                                t.v[m].z = (ccz[m] * invw + 1.0f) * 0.5f;
+                                t.v[m].w = ndw;
+                                t.v[m].s = currentPoly.vert[m].texCoords[0];
+                                t.v[m].t = currentPoly.vert[m].texCoords[1];
+                                t.v[m].light = currentPoly.vert[m].light;
+                            }
+                            t.flat = currentPoly.flatShade ? 1 : 0;
+                            t.tex4bpp = currentPoly.tex4bpp;
+                            t.texIndex = currentPoly.texIndex;
+                            t.blend = currentPoly.blend ? 1 : 0;
+                            t.texPageSmall = currentPoly.texPageSmall;
+                            t.colorIndex = currentPoly.colorIndex;
+                            t.palOffset = currentPoly.palOffset;
+                            t.texscrollx = currentPoly.texscrollx;
+                            t.texscrolly = currentPoly.texscrolly;
+                            t.tex_mask_x = currentPoly.tex_mask_x;
+                            t.tex_mask_y = currentPoly.tex_mask_y;
+                            t.clip_l = (int16_t)g_view_left;
+                            t.clip_t = (int16_t)g_view_top;
+                            t.clip_r = (int16_t)g_view_right;
+                            t.clip_b = (int16_t)g_view_bottom;
+                        }
+                    }
+                } else {
+                    ClipVert clipVerts[10];
+                    for (int m = 0; m < pn; m++) {
+                        clipVerts[m] = {ccx[m], ccy[m], ccz[m], ccw[m],
+                                        {currentPoly.vert[m].texCoords[0], currentPoly.vert[m].texCoords[1], currentPoly.vert[m].light, 0, 0}};
+                    }
+                    const int num_vertices = frustum_clip_w(clipVerts, pn, clipVerts);
+                    currentPoly.n = num_vertices;
+                    for (int m = 0; m < num_vertices; m++) {
+                        polyVert& pv = currentPoly.vert[m];
+                        const float ndw = clipVerts[m].w;
+                        const float invw = fast_recip(ndw);
+                        pv.clipCoords[0] = (clipVerts[m].x * invw + 1.0f) * 256.0f + g_view_offx;
+                        pv.clipCoords[1] = 512.0f - (clipVerts[m].y * invw + 1.0f) * 256.0f + g_view_offy;
+                        pv.clipCoords[2] = (clipVerts[m].z * invw + 1.0f) * 0.5f;
+                        pv.clipCoords[3] = ndw;
+                        pv.texCoords[0] = clipVerts[m].p[0];
+                        pv.texCoords[1] = clipVerts[m].p[1];
+                        pv.light = clipVerts[m].p[2];
+                    }
+                    if (num_vertices >= 3) drawShaded(&currentPoly);
+                }
+            }
+#else
             lastPoly = currentPoly;
 
             setIdentity(m_modelViewMatrix);
@@ -596,6 +891,7 @@ void recoverPolygonBlock(const u16* packet, int& numPolys) {
                     pv.clipCoords[3] = ndw;
                 }
             }
+#endif
 
             chunkOffset += chunkLength;
             numPolys++;
@@ -629,8 +925,10 @@ bool command3d(const u16* packet) {
     }
     default: break;   // 0x1000 / 0x1001: unknown global flags
     }
+#ifndef __PS3__
     for (int i = 0; i < numPolys; i++)
         if (m_polys[i].visible) drawShaded(&m_polys[i]);
+#endif
     return true;
 }
 
@@ -638,6 +936,29 @@ bool command3d(const u16* packet) {
 
 extern "C" void video3d_init(const char* rom_dir) {
     std::string d = std::string(rom_dir) + "/sams64_2/";
+#ifdef __PS3__
+    ps3_subsys_set(PS3_SYS_VIDEO3D, PS3_STATE_INITING, "loading vertsrom.bin (texturerom in RSX VRAM)");
+    // 16 MB texturerom.bin lives in RSX GDDR3 VRAM via ps3_rsx_upload_vram_roms()
+    // 24 MB vertsrom.bin is 128-byte aligned for Cell SPU 2 MFC DMA bursts!
+    g_vertsrom_aligned = (u16*)memalign(128, 0x1800000);
+    if (!g_vertsrom_aligned) hw_fatal("out of memory for vertsrom.bin");
+    {
+        FILE* f = fopen((d + "vertsrom.bin").c_str(), "rb");
+        if (!f || fread(g_vertsrom_aligned, 1, 0x1800000, f) != 0x1800000) {
+            if (f) fclose(f);
+            hw_fatal("can't read %svertsrom.bin", d.c_str());
+        }
+        fclose(f);
+    }
+    const bool spu_v3d_ok = ps3_spu_v3d_init(g_vertsrom_aligned, 0x1800000 / 2);
+    if (!spu_v3d_ok) {
+        m_vertsrom.assign(g_vertsrom_aligned, g_vertsrom_aligned + (0x1800000 / 2));
+        free(g_vertsrom_aligned);
+        g_vertsrom_aligned = nullptr;
+    }
+    ps3_subsys_set(PS3_SYS_VIDEO3D, PS3_STATE_RUNNING,
+                   spu_v3d_ok ? "RSX 3D + Cell SPU 2 async geom" : "RSX 3D active (PPU geom fallback)");
+#else
     auto read = [](const std::string& path) {
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) hw_fatal("can't open %s", path.c_str());
@@ -660,6 +981,7 @@ extern "C" void video3d_init(const char* rom_dir) {
             auto v = read(d + vt[g * 3 + c]);
             for (size_t w = 0; w < v.size() / 2; w++) m_vertsrom[(size_t)g * 0x600000 + w * 3 + c] = (u16)(v[w * 2] | v[w * 2 + 1] << 8);
         }
+#endif
 
     // MAME machine_start: texture wrap table defaults to 8 (256 texels).
     uint32_t* wrap = hw_phys_words(0x30000010);
@@ -669,19 +991,67 @@ extern "C" void video3d_init(const char* rom_dir) {
     setIdentity(m_projectionMatrix); setIdentity(m_modelViewMatrix); setIdentity(m_cameraMatrix);
 }
 
+#ifdef __PS3__
+#include <chrono>
+static double g_v3d_dl_acc = 0.0;
+extern "C" double ps3_v3d_prof_take(void) {
+    double v = g_v3d_dl_acc * 1000.0;
+    g_v3d_dl_acc = 0.0;
+    return v;
+}
+#endif
+
 // Display list upload trigger (write to 0x20300200): run the 16 packets at 0x20300000.
 extern "C" void video3d_dl_upload(uint32_t data) {
+#ifdef __PS3__
+    auto t0 = std::chrono::steady_clock::now();
+    m_dl_upload = data;
+    const uint32_t* w = hw_phys_words(0x20300000);
+    u16 dl[0x100];
+    for (int i = 0; i < 0x100; i++) dl[i] = (u16)(w[i / 2] >> ((i & 1) ? 0 : 16));
+    if (ps3_spu_v3d_ready()) {
+        if (!savestate_skip_video()) {
+            for (int ps = 0; ps < 0x100; ps += 16) {
+                const u16 op = dl[ps];
+                if (op == 0x0000) break;
+                if (op == 0x0012) arena_update_window(&dl[ps]);
+                else if (op == 0x0100 || op == 0x0101) arena_polygon();
+            }
+            u16 wrap_mask[32];
+            const uint32_t* wrap_words = hw_phys_words(0x30000010);
+            for (int i = 0; i < 8; i++) {
+                const u32 ww = wrap_words[i];
+                wrap_mask[i * 4 + 0] = (u16)(1u << ((ww >> 24) & 0xff));
+                wrap_mask[i * 4 + 1] = (u16)(1u << ((ww >> 16) & 0xff));
+                wrap_mask[i * 4 + 2] = (u16)(1u << ((ww >> 8) & 0xff));
+                wrap_mask[i * 4 + 3] = (u16)(1u << (ww & 0xff));
+            }
+            ps3_spu_v3d_submit_dl(data, wrap_mask, dl);
+        }
+        g_v3d_dl_acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
+    for (int packetStart = 0; packetStart < 0x100; packetStart += 16)
+        if (!command3d(&dl[packetStart])) break;
+    g_v3d_dl_acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+#else
     m_dl_upload = data;
     const uint32_t* w = hw_phys_words(0x20300000);
     u16 dl[0x100];
     for (int i = 0; i < 0x100; i++) dl[i] = (u16)(w[i / 2] >> ((i & 1) ? 0 : 16));
     for (int packetStart = 0; packetStart < 0x100; packetStart += 16)
         if (!command3d(&dl[packetStart])) break;
+#endif
 }
 
 // MAME clear3d (called at vblank when tcram 0x50 bit 16 is set).
 extern "C" void video3d_clear(void) {
+#ifdef __PS3__
+    if (ps3_spu_v3d_ready()) ps3_spu_v3d_submit_clear();
+    ps3_rsx_3d_clear();
+#else
     for (int i = 0; i < 512 * 512; i++) { g_depth_buffer_3d[i] = 100.0f; g_color_buffer_3d[i] = 0; }
+#endif
     m_paletteState3d = 0;
     setIdentity(m_projectionMatrix); setIdentity(m_modelViewMatrix); setIdentity(m_cameraMatrix);
     g_view_left = 0; g_view_right = 512; g_view_top = 0; g_view_bottom = 512;
@@ -689,7 +1059,13 @@ extern "C" void video3d_clear(void) {
     g_hd_tris.clear();
 }
 
-void video3d_live_tri_count(size_t* n) { *n = g_hd_tris.size(); }
+void video3d_live_tri_count(size_t* n) {
+#ifdef __PS3__
+    *n = ps3_spu_v3d_ready() ? ps3_spu_v3d_tri_count() : ps3_rsx_3d_tri_count();
+#else
+    *n = g_hd_tris.size();
+#endif
+}
 static std::vector<HdTri> g_hd_frame;
 void video3d_hd_snapshot(void) { g_hd_frame = g_hd_tris; }
 const HdTri* video3d_hd_tris(size_t* count) { *count = g_hd_frame.size(); return g_hd_frame.data(); }

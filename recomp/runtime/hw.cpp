@@ -9,6 +9,34 @@
 #include "pagestate.h"
 #include "funcs.h"
 #include "kernel_sams64_2.h"
+#ifdef __PS3__
+#include "platform/ps3/ps3_log.h"
+#include "platform/ps3/ps3_rsx.h"
+#include "platform/ps3/ps3_async.h"
+#include "platform/ps3/ps3_spu_io.h"
+#include "platform/ps3/ps3_spu_v53.h"
+#include "platform/ps3/ps3_spu_dsp.h"
+#include "platform/ps3/ps3_spu_v3d.h"
+#include "platform/ps3/ps3_audio.h"
+#include "platform/ps3/ps3_input.h"
+#include "frontend/frontend.h"
+#include <malloc.h>
+extern volatile bool g_ps3_quit_requested;
+extern "C" void ps3_clean_shutdown_and_exit(bool reboot, uint32_t frame);
+extern "C" void ps3_video_cache_stats(uint64_t* sc_h, uint64_t* sc_m, uint64_t* sp_h, uint64_t* sp_m);
+extern "C" void ps3_video_subprof_take(double* pal, double* spr, double* bg, double* d3, double* fg, double* clr, double* rsx);
+extern "C" void ps3_get_cache_stats(uint64_t* sc_h, uint64_t* sc_m, uint64_t* sp_h, uint64_t* sp_m, uint64_t* cr_h, uint64_t* cr_m);
+extern "C" void ps3_sound_diag(char* buf, unsigned sz);
+extern "C" void ps3_sound_prof_take(double* cpu_ms, double* dsp_ms);
+extern "C" double ps3_rsx_flip_ms_take(void);
+extern "C" bool ps3_menu_is_open(void);
+extern "C" void ps3_input_poll_menu(void);
+extern "C" void ps3_rsx_present_quick_menu(void);
+extern "C" void ps3_audio_pause(bool on);
+extern volatile bool g_ps3_quit_requested;
+extern "C" double ps3_v3d_prof_take(void);
+extern "C" void ps3_audio_diag(uint32_t* pushed, uint32_t* dropped, int* peak);
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -47,14 +75,33 @@ uint8_t* add_region(uint32_t base, uint32_t size, bool ro, const char* name, uin
     // The large areas the game writes to are watched for writes, so that online play's save states only
     // copy the pages that changed (pagestate.h). The sound board's memory is not part of those states.
     const bool big = !ro && (base == 0x00000000 || base == 0x20000000 || base == 0x20100000 || base == 0x30000000);
-    if (!data) data = big ? pagestate_alloc(size) : (uint8_t*)calloc(1, size);
+    if (!data) {
+#ifdef __PS3__
+        if (base == 0x60000000) {
+            // 128-byte aligned for Cell SPU 1 MFC DMA!
+            data = (uint8_t*)memalign(128, size);
+            if (data) memset(data, 0, size);
+        } else {
+            data = big ? pagestate_alloc(size) : (uint8_t*)calloc(1, size);
+        }
+#else
+        data = big ? pagestate_alloc(size) : (uint8_t*)calloc(1, size);
+#endif
+    }
     g_regions.push_back({base, size, data, ro, name});
     return data;
 }
 
 Region* find_region(uint32_t pa) {
-    for (auto& r : g_regions)
-        if (pa - r.base < r.size) return &r;
+    static Region* s_last_r = nullptr;
+    if (__builtin_expect(s_last_r && (pa - s_last_r->base < s_last_r->size), 1))
+        return s_last_r;
+    for (auto& r : g_regions) {
+        if (pa - r.base < r.size) {
+            s_last_r = &r;
+            return &r;
+        }
+    }
     return nullptr;
 }
 
@@ -97,6 +144,9 @@ const char* region_name(uint32_t pa) {
     if (pa - 0x1F701200u < 0x80) return "dma";
     if (pa - 0x1F702100u < 0x80) return "rtc";
     if (pa == 0x1F7021C4u) return "io-mcu irq";
+#ifdef __PS3__
+    if (pa - 0x04000000u < 0x02000000u) return "cart rom";
+#endif
     Region* r = find_region(pa);
     return r ? r->name : "UNMAPPED";
 }
@@ -105,12 +155,19 @@ const char* region_name(uint32_t pa) {
 bool is_bulk(uint32_t pa, Region** out) {
     Region* r = find_region(pa);
     *out = r;
+#ifdef __PS3__
+    if (pa - 0x04000000u < 0x02000000u) return true;
+#endif
     return r && r->size >= 0x4000 && pa - 0x1F700000u >= 0x2200;
 }
 
 void log_io(uint32_t va, uint32_t pa, bool write, uint32_t value, int size) {
+#ifdef __PS3__
+    if (!g_cfg.trace_io && g_io.size() >= 256) return;
+#endif
     Region* r;
-    uint32_t key = is_bulk(pa, &r) ? r->base : pa;
+    bool bulk = is_bulk(pa, &r);
+    uint32_t key = bulk ? (r ? r->base : 0x04000000u) : pa;
     IoStat& s = g_io[key];
     bool first = (write ? s.writes : s.reads) == 0;
     if (write) { s.writes++; s.last_write = value; } else s.reads++;
@@ -125,8 +182,8 @@ void log_io(uint32_t va, uint32_t pa, bool write, uint32_t value, int size) {
 
 // ---- interrupts -------------------------------------------------------------------------
 void update_irq_level() {
-    for (int i = 0; i < 31; i++)
-        if (g_irq_pending & (1u << i)) { g_irq_level = (uint32_t)i; return; }
+    const uint32_t m = g_irq_pending & 0x7FFFFFFFu;
+    if (m) g_irq_level = (uint32_t)__builtin_ctz(m);
 }
 
 void raise_irq(uint32_t bits) {
@@ -136,14 +193,27 @@ void raise_irq(uint32_t bits) {
 }
 
 // ---- address translation ----------------------------------------------------------------
+uint32_t g_tlb_mru_mask = 0, g_tlb_mru_hi = 1, g_tlb_mru_off = 0, g_tlb_mru_base = 0;
+inline void tlb_invalidate_mru() { g_tlb_mru_mask = 0; g_tlb_mru_hi = 1; }
+
 bool translate(uint32_t va, uint32_t& pa) {
-    if ((va >> 30) == 2u) { pa = va & 0x1FFFFFFFu; return true; }   // KSEG0 / KSEG1
+    if (__builtin_expect((va >> 30) == 2u, 1)) { pa = va & 0x1FFFFFFFu; return true; }   // KSEG0 / KSEG1
+    if (__builtin_expect((va & g_tlb_mru_mask) == g_tlb_mru_hi, 1)) {
+        pa = g_tlb_mru_base + (va & g_tlb_mru_off);
+        return true;
+    }
     for (const Tlb& t : g_tlb) {
         if (!t.valid) continue;
         uint32_t page = ((t.mask >> 13) + 1) * 0x1000u;   // size of one of the two pages
         uint32_t pair_mask = ~(page * 2 - 1);
         if ((va & pair_mask) == (t.hi & pair_mask)) {
-            pa = ((va & page) ? t.p1 : t.p0) + (va & (page - 1));
+            const bool hi_half = (va & page) != 0;
+            const uint32_t pbase = hi_half ? t.p1 : t.p0;
+            g_tlb_mru_mask = ~((page - 1));
+            g_tlb_mru_hi = va & g_tlb_mru_mask;
+            g_tlb_mru_off = page - 1;
+            g_tlb_mru_base = pbase;
+            pa = pbase + (va & (page - 1));
             return true;
         }
     }
@@ -154,11 +224,18 @@ bool translate(uint32_t va, uint32_t& pa) {
 void do_dma() {
     // MAME do_dma: copies (len + 1) words from start to dst, both physical.
     uint32_t words = g_dma_len + 1;
-    Region* s = find_region(g_dma_src);
     Region* d = find_region(g_dma_dst);
     fprintf(stderr, "[dma] %08X -> %08X, %u words  (in %s)\n", g_dma_src, g_dma_dst, words, cur_func());
+#ifdef __PS3__
+    PS3_LOGI("dma", "%08X -> %08X (%u w) in %s f=%u", g_dma_src, g_dma_dst, words, cur_func(), g_frame);
+    ps3_log_flush();
+#endif
+    Region* s = find_region(g_dma_src);
     if (s && d && g_dma_src - s->base + words * 4 <= s->size && g_dma_dst - d->base + words * 4 <= d->size) {
         memcpy(d->data + (g_dma_dst - d->base), s->data + (g_dma_src - s->base), (size_t)words * 4);
+#ifdef __PS3__
+        if (g_dma_dst - 0x60000000u < 0x00400000u) ps3_spu_v53_mark_ram_dirty();
+#endif
     } else {
         hw_fatal("DMA outside known memory: %08X -> %08X (%u words)", g_dma_src, g_dma_dst, words);
     }
@@ -208,6 +285,7 @@ int rtc_read(int reg) {
 
 // Returns true and sets v if the register has special read behaviour.
 bool read_hook(uint32_t pa, uint32_t& v) {
+    if (__builtin_expect(pa < 0x1F700000u, 1)) return false;
     switch (pa) {
     case 0x1F70001C: v = 0; return true;                   // bit 0x40 must be clear or games hang
     case 0x1F701084: v = 2; return true;                   // MCU -> MIPS latch
@@ -252,6 +330,7 @@ void sprite_clear(uint32_t pa, uint32_t mask, bool odd) {
 }
 
 void write_hook(uint32_t pa, uint32_t v, uint32_t mask) {
+    if (__builtin_expect(pa < 0x1F700000u, 1)) return;
     if (pa - 0x2000D800u < 0xC00) { sprite_clear(pa, mask, false); return; }
     if (pa - 0x2000E400u < 0xC00) { sprite_clear(pa, mask, true); return; }
     switch (pa) {
@@ -261,13 +340,23 @@ void write_hook(uint32_t pa, uint32_t v, uint32_t mask) {
     case 0x1F701224: g_dma_len = v; do_dma(); break;
     case 0x1F701084: g_mcu_en = v & 0xFF; break;
     case 0x1F7021C4:   // MIPS -> I/O MCU command interrupt (MAME mips_to_iomcu_irq_w)
-        if (mask & 0xFFFF0000u) { io_board_run(); io_board_command_irq(); }
+        if (mask & 0xFFFF0000u) {
+            io_board_run(); io_board_command_irq();
+        }
         break;
     case 0x20300200: video3d_dl_upload(v); g_fifo_irq_at = g_ticks + 200; if (g_next_event > g_fifo_irq_at) g_next_event = g_fifo_irq_at; break;
     case 0x6F000000:
-        if (mask & 0xFFFF0000u) fprintf(stderr, "[sound] cpu %s (%04X) in %s, frame %u\n",
-                                        (v >> 16) == 0x55AA ? "ON" : (v >> 16) == 0xAA55 ? "OFF" : "?",
-                                        v >> 16, cur_func(), g_frame);
+        if (mask & 0xFFFF0000u) {
+            fprintf(stderr, "[sound] cpu %s (%04X) in %s, frame %u\n",
+                    (v >> 16) == 0x55AA ? "ON" : (v >> 16) == 0xAA55 ? "OFF" : "?",
+                    v >> 16, cur_func(), g_frame);
+#ifdef __PS3__
+            PS3_LOGI("sound", "cpu %s (%04X) in %s frame=%u",
+                     (v >> 16) == 0x55AA ? "ON" : (v >> 16) == 0xAA55 ? "OFF" : "?",
+                     v >> 16, cur_func(), g_frame);
+            ps3_log_flush();
+#endif
+        }
         sound_main_write(pa, v, mask);
         break;
     case 0x68000000: case 0x68000008:
@@ -290,8 +379,11 @@ void phys_write(uint32_t pa, uint32_t v, int size) {
         uint8_t* p = r->data + (pa - r->base);
         uint32_t off = pa - r->base;
         if (size == 4) *(uint32_t*)p = v;
-        else if (size == 2) *(uint16_t*)(r->data + (off ^ 2)) = (uint16_t)v;
-        else r->data[off ^ 3] = (uint8_t)v;
+        else if (size == 2) *(uint16_t*)(r->data + (off ^ HW_HALF_XOR)) = (uint16_t)v;
+        else r->data[off ^ HW_BYTE_XOR] = (uint8_t)v;
+#ifdef __PS3__
+        if (__builtin_expect(pa - 0x60200000u < 0x200000u, 0) && ps3_spu_v53_ready()) ps3_spu_v53_mark_ram_dirty();
+#endif
     }
     uint32_t aligned = pa & ~3u;
     uint32_t shift = size == 4 ? 0 : size == 2 ? (16 * (1 - ((pa >> 1) & 1))) : (8 * (3 - (pa & 3)));
@@ -316,21 +408,37 @@ bool g_unlock_silber = false;
 uint32_t access_read(uint32_t va, int size) {
     uint32_t pa;
     if (!translate(va, pa)) hw_fatal("read from unmapped address %08X (no TLB entry) in %s", va, cur_func());
-    if (pa - 0x1F808000u < 0x800) io_board_run();   // let the I/O MCU catch up before sharing RAM
+    if (pa - 0x1F808000u < 0x800) {
+        io_board_run();   // let the I/O MCU (SPE 0) catch up before sharing RAM — zero V53A wait!
+    }
     uint32_t w = phys_read32(pa & ~3u);
     if (g_unlock_silber && (pa & ~3u) == SILBER_FLAGS_PA) w |= SILBER_BIT << 16;   // (the word's upper half)
     uint32_t v = size == 4 ? w
                : size == 2 ? (w >> (16 * (1 - ((pa >> 1) & 1)))) & 0xFFFF
                            : (w >> (8 * (3 - (pa & 3)))) & 0xFF;
-    if (pa >= HW_RAM_SIZE) log_io(va, pa, false, v, size);
+    if (pa >= HW_RAM_SIZE) {
+#ifdef __PS3__
+        if (__builtin_expect(g_cfg.trace_io || g_io_printed < g_cfg.io_log_limit, 0)) log_io(va, pa, false, v, size);
+#else
+        log_io(va, pa, false, v, size);
+#endif
+    }
     return v;
 }
 
 void access_write(uint32_t va, uint32_t v, int size) {
     uint32_t pa;
     if (!translate(va, pa)) hw_fatal("write %08X to unmapped address %08X (no TLB entry) in %s", v, va, cur_func());
-    if (pa - 0x1F808000u < 0x800) io_board_run();
-    if (pa >= HW_RAM_SIZE) log_io(va, pa, true, v, size);
+    if (pa - 0x1F808000u < 0x800) {
+        io_board_run();   // independent of V53A worker!
+    }
+    if (pa >= HW_RAM_SIZE) {
+#ifdef __PS3__
+        if (__builtin_expect(g_cfg.trace_io || g_io_printed < g_cfg.io_log_limit, 0)) log_io(va, pa, true, v, size);
+#else
+        log_io(va, pa, true, v, size);
+#endif
+    }
     if (g_unlock_silber && pa == SILBER_FLAGS_PA && size == 2) {
         // store bit 13 only if it was earned (see above)
         const uint32_t stored = phys_read32(SILBER_FLAGS_PA) >> 16;
@@ -370,7 +478,7 @@ bool hw_get_unlock_silber(void) { return g_unlock_silber; }
 // with BURIKI_WATCH; NOTES.md, "Controls"): 0 no fight, 4 a challenger choosing, 1 setting up, 2 the walk-in
 // and READY, 3 fighting, 7 a break in the fight (98 frames, then 3 again), 5 over.
 bool hw_fight_in_progress(void) {
-    const uint8_t v = g_ram[0x000F3A51 ^ 3];
+    const uint8_t v = g_ram[0x000F3A51 ^ HW_BYTE_XOR];
     const int a = v >> 4, b = v & 15;
     return a == 3 || a == 7 || b == 3 || b == 7;
 }
@@ -379,7 +487,7 @@ void hw_set_unlock_silber(bool on) {
     return;
     if (!g_ram) return;
     // the game's cached copy of the flags, if it has loaded them already
-    uint16_t* cache = (uint16_t*)(g_ram + (SILBER_CACHE_RAM ^ 2));
+    uint16_t* cache = (uint16_t*)(g_ram + (SILBER_CACHE_RAM ^ HW_HALF_XOR));
     if (!(*cache & SILBER_CACHE_LOADED)) return;
     const bool earned = (hw_phys_words(SILBER_FLAGS_PA)[0] >> 16) & SILBER_BIT;
     if (on || earned) *cache |= SILBER_BIT;
@@ -411,7 +519,7 @@ const GameOption k_game_options[GOPT_COUNT] = {
     {0x2058, 0x1446F8, 0, 1},   // CONTINUE          0 off, 1 on
     {0x205D, 0x1446FD, 0, 1},   // BLOOD DISP.       0 off, 1 on
 };
-uint8_t* nvram_byte(uint32_t off) { return (uint8_t*)hw_phys_words(0x1F800000 + (off & ~3u)) + ((off & 3) ^ 3); }
+uint8_t* nvram_byte(uint32_t off) { return (uint8_t*)hw_phys_words(0x1F800000 + (off & ~3u)) + ((off & 3) ^ HW_BYTE_XOR); }
 }
 
 // Ready = the saved difficulty is a real value and the game's RAM copy agrees with it (so the
@@ -421,7 +529,7 @@ bool hw_game_options_ready(void) {
     if (!g_ram) return false;
     const GameOption& d = k_game_options[GOPT_DIFFICULTY];
     const uint8_t v = *nvram_byte(d.nv);
-    return v >= d.lo && v <= d.hi && g_ram[d.ram ^ 3] == v;
+    return v >= d.lo && v <= d.hi && g_ram[d.ram ^ HW_BYTE_XOR] == v;
 }
 
 int hw_game_option_get(int option) {
@@ -436,7 +544,7 @@ void hw_game_option_set(int option, int value) {
     if (value < o.lo) value = o.lo;
     if (value > o.hi) value = o.hi;
     *nvram_byte(o.nv) = (uint8_t)value;
-    g_ram[o.ram ^ 3] = (uint8_t)value;
+    g_ram[o.ram ^ HW_BYTE_XOR] = (uint8_t)value;
     fprintf(stderr, "[options] arcade option %d = %d\n", option, value);
 }
 
@@ -452,6 +560,7 @@ extern "C++" void hw_state(StateIO& io, void* recomp_ctx) {
     io.raw(recomp_ctx, sizeof(recomp_context));
     io.pod(g_ticks); io.pod(g_next_event); io.pod(g_cop0_status);
     io.pod(g_tlb);
+    tlb_invalidate_mru();
     io.pod(g_irq_pending); io.pod(g_irq_level);
     io.pod(g_dma_src); io.pod(g_dma_dst); io.pod(g_dma_len);
     io.pod(g_mcu_en);
@@ -463,9 +572,14 @@ extern "C++" void hw_state(StateIO& io, void* recomp_ctx) {
 void hw_tlb_write(uint32_t index, uint32_t pagemask, uint32_t entryhi, uint32_t phys0, uint32_t phys1) {
     if (index >= 48) hw_fatal("TLB index %u out of range", index);
     g_tlb[index] = {true, pagemask, entryhi & 0xFFFFE000u, phys0, phys1};
+    tlb_invalidate_mru();
     uint32_t page = ((pagemask >> 13) + 1) * 0x1000u;
     fprintf(stderr, "[tlb] #%u  %08X-%08X -> %08X, %08X-%08X -> %08X\n", index,
             entryhi, entryhi + page - 1, phys0, entryhi + page, entryhi + 2 * page - 1, phys1);
+#ifdef __PS3__
+    PS3_LOGI("tlb", "#%u %08X->%08X/%08X pg=%uKB f=%u", index, entryhi, phys0, phys1, page / 1024u, g_frame);
+    ps3_log_flush();
+#endif
 }
 
 uint32_t hw_cop0_count(void) {
@@ -502,7 +616,7 @@ void hw_report(void) {
     for (auto& [pa, s] : g_io) {
         Region* r;
         if (is_bulk(pa, &r))
-            fprintf(stderr, "  (area)     %-12s %10llu %10llu  %-10s %s\n", r->name,
+            fprintf(stderr, "  (area)     %-12s %10llu %10llu  %-10s %s\n", r ? r->name : "cart rom",
                     (unsigned long long)s.reads, (unsigned long long)s.writes, "", s.first_func);
         else
             fprintf(stderr, "  %08X   %-12s %10llu %10llu  %08X   %s\n", pa, region_name(pa),
@@ -561,7 +675,7 @@ static void hw_watch_frame() {
         }
     }
     for (size_t i = 0; i < addrs.size(); i++) {
-        const int v = g_ram[addrs[i] ^ 3];
+        const int v = g_ram[addrs[i] ^ HW_BYTE_XOR];
         if (v != last[i]) { fprintf(stderr, "[watch] frame %u: %08X = %02X\n", g_frame, 0x80000000u | addrs[i], v); last[i] = v; }
     }
 }
@@ -602,15 +716,15 @@ static void hw_debug_frame() {
         if (g_frame >= k.f0 && g_frame <= k.f1)
             for (int i = 0; i < k.bytes; i++) {
                 const uint8_t b = (uint8_t)(k.val >> (8 * (k.bytes - 1 - i)));
-                if ((k.addr >> 16) == 0x1F80) ((uint8_t*)hw_phys_words((k.addr + i) & ~3u))[((k.addr + i) & 3) ^ 3] = b;
-                else g_ram[(k.addr + i) ^ 3] = b;
+                if ((k.addr >> 16) == 0x1F80) ((uint8_t*)hw_phys_words((k.addr + i) & ~3u))[((k.addr + i) & 3) ^ HW_BYTE_XOR] = b;
+                else g_ram[(k.addr + i) ^ HW_BYTE_XOR] = b;
             }
     if (std::find(dump_frames.begin(), dump_frames.end(), g_frame) != dump_frames.end()) {
         char name[64];
         snprintf(name, sizeof name, "/ram_%05u.bin", g_frame);
         if (FILE* f = fopen((dump_dir + name).c_str(), "wb")) {
             std::vector<uint8_t> be(HW_RAM_SIZE);
-            for (uint32_t i = 0; i < HW_RAM_SIZE; i++) be[i] = g_ram[i ^ 3];
+            for (uint32_t i = 0; i < HW_RAM_SIZE; i++) be[i] = g_ram[i ^ HW_BYTE_XOR];
             fwrite(be.data(), 1, be.size(), f);
             fclose(f);
         }
@@ -633,6 +747,14 @@ void hw_fatal(const char* fmt, ...) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     fprintf(stderr, "\n[FATAL] %s\n", msg);
+#ifdef __PS3__
+    PS3_LOGE("FATAL", "%s", msg);
+    for (uint32_t i = 0; i < 16; i++) {
+        const char* f = g_func_ring[(g_func_ring_pos - 16u + i) & (HW_FUNC_RING - 1)];
+        if (f) PS3_LOGE("trace", "  [-%u] %s", 16u - i, f);
+    }
+    ps3_log_flush();
+#endif
     hw_dump_recent_functions();
     hw_report();
     fflush(stderr);
@@ -648,6 +770,23 @@ void hw_init(const HwConfig* cfg) {
 
     // Cartridge program ROM, 32 MB at physical 0x04000000. Each pair of chips is
     // interleaved 16 bits at a time (MAME: ROM_LOAD32_WORD_SWAP, even chip in the high half).
+#ifdef __PS3__
+    // Init RSX early so 144 MB graphics ROMs go straight into GDDR3 VRAM, freeing 48 MB XDR
+    // so the ENTIRE 32 MB cartrom.bin lives in XDR RAM (zero HDD cache misses ever!).
+    if (!g_video_cfg.headless) ps3_rsx_init();
+    ps3_subsys_set(PS3_SYS_CART, PS3_STATE_INITING, "loading full 32MB cartrom.bin into XDR RAM");
+    {
+        uint8_t* cart = add_region(0x04000000, 0x02000000, true, "cart rom");
+        std::string cp = dir + "/sams64_2/cartrom.bin";
+        FILE* f = fopen(cp.c_str(), "rb");
+        if (!f || fread(cart, 1, 0x02000000, f) != 0x02000000) {
+            if (f) fclose(f);
+            hw_fatal("can't read %s", cp.c_str());
+        }
+        fclose(f);
+    }
+    ps3_subsys_set(PS3_SYS_CART, PS3_STATE_RUNNING, "32MB full XDR RAM (0 miss)");
+#else
     uint8_t* cart = add_region(0x04000000, 0x02000000, true, "cart rom");
     const char* pairs[4][2] = {{"005pr01a.81", "005pr02a.82"}, {"005pr03a.83", "005pr04a.84"},
                                {"005pr05a.85", "005pr06a.86"}, {"005pr07a.87", "005pr08a.88"}};   // Warriors Rage: 4 x 8 MB (MAME gameprg 0x2000000)
@@ -661,6 +800,7 @@ void hw_init(const HwConfig* cfg) {
             out[i] = h << 16 | l;
         }
     }
+#endif
 
     // BIOS: big-endian, 512 KB at 0x1FC00000.
     // BIOS region decides the game's language: brom1 = Japan, bios_us = USA,
@@ -689,6 +829,9 @@ void hw_init(const HwConfig* cfg) {
     menu_art_build();               // the pause menu's portraits, from the sprite ROMs
     io_board_init(cfg->rom_dir, cfg->ticks_per_frame);
     sound_init(cfg->rom_dir, cfg->ticks_per_frame, cfg->sound_play, cfg->wav_path);
+#ifdef __PS3__
+    ps3_async_init();
+#endif
     input_print_help();
 
     g_next_vblank = cfg->ticks_per_frame;
@@ -724,12 +867,37 @@ void hw_events(uint8_t* rdram, recomp_context* ctx) {
         g_vblank_end = g_ticks + g_cfg.ticks_per_frame / 12;
         g_in_vblank = true;
         g_frame++;
+#ifdef __PS3__
+        // True full-parallel Cell pipeline:
+        // - PPU 0 kicks SPE 0 (TLCS-870), kicks PPU 1 (V53A+DSP), then runs video_frame() (RSX)
+        //   AND next frame's MIPS in parallel with V53A (100% disjoint memory, zero IO stall!).
+        { PerfTimer t(g_perf_io); io_board_run(); }
+        bool async_ok = ps3_async_active();
+        if (async_ok) {
+            { PerfTimer t(g_perf_sound); ps3_async_wait(); }
+            sound_frame();
+            ps3_async_start(g_ticks);
+        }
+        if (!savestate_skip_video()) { PerfTimer t(g_perf_video); video_frame(); }
+        netplay_frame(ctx, __builtin_return_address(0), g_in_irq);
+        input_sample_frame();
+        if (ps3_menu_is_open()) {
+            ps3_audio_pause(true);
+            while (ps3_menu_is_open() && !g_ps3_quit_requested) {
+                ps3_input_poll_menu();
+                ps3_rsx_present_quick_menu();
+            }
+            ps3_audio_pause(false);
+        }
+        if (!async_ok) { PerfTimer t(g_perf_sound); sound_frame(); }
+#else
         if (!savestate_skip_video()) { PerfTimer t(g_perf_video); video_frame(); }   // draw + present the frame the game just built
         // Online play: exchange controls with the other player; may put the machine back to an earlier
         // frame (a rollback), after which the frames up to this one play again without being drawn.
         netplay_frame(ctx, __builtin_return_address(0), g_in_irq);
         input_sample_frame();        // controls for the next frame
         { PerfTimer t(g_perf_sound); sound_frame(); }   // this frame's audio to the speakers / WAV
+#endif
         raise_irq(1u << 0);
         if (g_frame <= 5 || g_frame % 60 == 0) fprintf(stderr, "[frame] %u  (%llu calls)\n", g_frame, (unsigned long long)g_ticks);
         {
@@ -767,6 +935,69 @@ void hw_events(uint8_t* rdram, recomp_context* ctx) {
             g_perf_video = g_perf_sound = g_perf_io = 0;
         }
         hw_debug_frame();
+#ifdef __PS3__
+        fe_nvram_tick();
+        if (g_frame <= 5 || g_frame % 30 == 0) {
+            static auto p_t = std::chrono::steady_clock::now();
+            static uint32_t p_f = 0;
+            auto now = std::chrono::steady_clock::now();
+            double dt_ms = std::chrono::duration<double>(now - p_t).count() * 1000.0;
+            uint32_t df = (g_frame > p_f) ? (g_frame - p_f) : 1;
+            p_t = now; p_f = g_frame;
+
+            double v53_ms = 0, dsp_ms = 0, aw_io = 0, aw_sn = 0;
+            double io_w = 0, spu0_ms = 0; uint32_t io_c = 0, io_pc = 0;
+            double v3d_w = 0, spu2_ms = 0; uint32_t v3d_jobs = 0;
+            ps3_sound_prof_take(&v53_ms, &dsp_ms);
+            ps3_async_prof_take(&aw_io, &aw_sn);
+            ps3_spu_io_prof_take(&io_w, &spu0_ms, &io_c, &io_pc);
+            ps3_spu_v3d_prof_take(&v3d_w, &spu2_ms, &v3d_jobs);
+            double v3d_dl_ms = ps3_v3d_prof_take();
+            double vid_ms = g_perf_video * 1000.0;
+            double snd_ms = g_perf_sound * 1000.0;
+            double io_ms  = g_perf_io * 1000.0;
+            double oth_ms = dt_ms - vid_ms - snd_ms - io_ms;
+            if (oth_ms < 0) oth_ms = 0;
+            g_perf_video = g_perf_sound = g_perf_io = 0;
+
+            uint64_t sc_h = 0, sc_m = 0, sp_h = 0, sp_m = 0, cr_h = 0, cr_m = 0;
+            ps3_get_cache_stats(&sc_h, &sc_m, &sp_h, &sp_m, &cr_h, &cr_m);
+            static uint64_t p_scm = 0, p_spm = 0, p_crm = 0;
+            PS3_LOGI("prof", "f=%u %.1ffps tot=%.1fms/f [game=%.1f(v3d=%.1f) vid=%.1f sndw=%.1f w(io=%.1f sn=%.1f v53=%.1f dsp=%.1f) s0(w=%.1f r=%.1f c=%u pc=%04X) s2(w=%.1f r=%.1f j=%u)] avail=%uMB fn=%s",
+                     g_frame, (double)df * 1000.0 / (dt_ms > 0.1 ? dt_ms : 0.1), dt_ms / df,
+                     oth_ms / df, v3d_dl_ms / df, vid_ms / df, snd_ms / df,
+                     aw_io / df, aw_sn / df, v53_ms / df, dsp_ms / df,
+                     io_w / df, spu0_ms / df, io_c, (unsigned)io_pc,
+                     v3d_w / df, spu2_ms / df, v3d_jobs,
+                     ps3_mem_avail_kb() / 1024u, cur_func());
+            double r_sub=0, r_pal=0, r_tm=0, r_spr=0, r_d3=0;
+            uint32_t r_tris=0, r_sprs=0;
+            ps3_rsx_prof_take(&r_sub, &r_pal, &r_tm, &r_spr, &r_d3, &r_tris, &r_sprs);
+            double vp_pal=0,vp_spr=0,vp_bg=0,vp_d3=0,vp_fg=0,vp_clr=0,vp_rsx=0;
+            ps3_video_subprof_take(&vp_pal, &vp_spr, &vp_bg, &vp_d3, &vp_fg, &vp_clr, &vp_rsx);
+            double r_flip = ps3_rsx_flip_ms_take();
+            extern void ps3_rsx_gpu_prof_take(double* g3d, double* g2d, double* gov, double* gsc, double* gtot);
+            double g3d=0, g2d=0, gov=0, gsc=0, gtot=0;
+            ps3_rsx_gpu_prof_take(&g3d, &g2d, &gov, &gsc, &gtot);
+            PS3_LOGI("rsx", "f=%u [sub=%.1f flip=%.1f gpu=%.1f(3d=%.1f 2d=%.1f ov=%.1f sc=%.1f) vp=%.1f vs=%.1f pal=%.1f tm=%.1f spr=%.1f 3d=%.1f clr=%.1f tris=%u sprs=%u] dualPPU=%d",
+                     g_frame, r_sub/df, r_flip/df, gtot/df, g3d/df, g2d/df, gov/df, gsc/df,
+                     vp_pal/df, vp_spr/df, r_pal/df, r_tm/df, r_spr/df, r_d3/df, vp_clr/df, r_tris, r_sprs,
+                     ps3_async_active() ? 1 : 0);
+            p_scm = sc_m; p_spm = sp_m; p_crm = cr_m;
+
+            if (g_frame % 60 == 0 || g_frame == 180) {
+                char sdiag[200];
+                ps3_sound_diag(sdiag, sizeof(sdiag));
+                uint32_t ap = 0, ad = 0; int apeak = 0;
+                ps3_audio_diag(&ap, &ad, &apeak);
+                PS3_LOGI("snd", "%s | out(blk=%u drop=%u peak=%d)", sdiag, ap, ad, apeak);
+            }
+            ps3_log_flush();
+        }
+        if (g_ps3_quit_requested) {
+            ps3_clean_shutdown_and_exit(false, g_frame);
+        }
+#endif
         // Save-state test (env BURIKI_SAVETEST). The place in the recompiled code this frame ended at is
         // where hw_events was called from.
         savestate_frame(ctx, __builtin_return_address(0), g_in_irq);
@@ -782,9 +1013,17 @@ void hw_events(uint8_t* rdram, recomp_context* ctx) {
     }
     if (g_in_vblank && g_ticks >= g_vblank_end) g_in_vblank = false;
     if (g_ticks >= g_next_mcu) {
+#ifdef __PS3__
+        if (!ps3_async_active()) {
+            { PerfTimer t(g_perf_io); io_board_run(); }
+            { PerfTimer t(g_perf_sound); sound_run(); }
+        }
+        g_next_mcu = g_ticks + (ps3_async_active() ? 50000u : 2048u);
+#else
         { PerfTimer t(g_perf_io); io_board_run(); }
         { PerfTimer t(g_perf_sound); sound_run(); }
         g_next_mcu = g_ticks + MCU_SLICE_TICKS;
+#endif
     }
     if (g_ticks >= g_fifo_irq_at) { g_fifo_irq_at = UINT64_MAX; raise_irq(1u << 3); }
 
@@ -814,5 +1053,15 @@ void hw_events(uint8_t* rdram, recomp_context* ctx) {
     if (g_irq_pending && g_ticks + 64 < next) next = g_ticks + 64;   // re-check masked irqs
     g_next_event = next;
 }
+
+#ifdef __PS3__
+void ps3_get_cache_stats(uint64_t* sc_h, uint64_t* sc_m,
+                         uint64_t* sp_h, uint64_t* sp_m,
+                         uint64_t* cr_h, uint64_t* cr_m) {
+    ps3_video_cache_stats(sc_h, sc_m, sp_h, sp_m);
+    if (cr_h) *cr_h = 0;
+    if (cr_m) *cr_m = 0;
+}
+#endif
 
 } // extern "C"

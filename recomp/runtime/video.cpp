@@ -9,9 +9,19 @@
 #include "video.h"
 #include "hw.h"
 #include "frontend/frontend.h"
+#ifndef __PS3__
 #include "frontend/hd_hook.h"
+#else
+bool fe_setting_enhanced(void);
+#endif
 #include "video_layers.h"
 #include "hd3d.h"
+#ifdef __PS3__
+#include "platform/ps3/ps3_log.h"
+#include "platform/ps3/ps3_rsx.h"
+#include "platform/ps3/ps3_rom_cache.h"
+extern "C" void ps3_fe_tick_overlay(void);
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +47,10 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int16_t 
 // ---- graphics ROMs ----------------------------------------------------------------------
 std::vector<u8> g_scrtile;   // (SS64: 32 MB; Buriki: 64 MB) tilemap characters (after hng64_reorder)
 std::vector<u8> g_sprtile;   // 64 MB sprite characters
+#ifdef __PS3__
+Ps3RomCache g_scrtile_cache;
+Ps3RomCache g_sprtile_cache;
+#endif
 
 struct Layout {
     int w, h, bpp;
@@ -63,6 +77,9 @@ const Layout hng64_16x16x8_spritelayout = {16, 16, 8, 32 * 64,
 
 struct Gfx {
     const u8* data;
+#ifdef __PS3__
+    Ps3RomCache* cache;
+#endif
     const Layout* lay;
     u32 elements;
     u32 granularity;   // colours per palette bank
@@ -74,7 +91,11 @@ Gfx g_gfx[6];
 
 inline u8 gfx_pixel(const Gfx& g, u32 code, int x, int y) {
     u32 bit = code * g.lay->charinc + g.lay->yoffs[y] + g.lay->xoffs[x];
+#ifdef __PS3__
+    u8 b = g.cache ? g.cache->read_u8(bit >> 3) : 0;
+#else
     u8 b = g.data[bit >> 3];
+#endif
     if (g.lay->bpp == 8) return b;
     return (bit & 4) ? (b & 0x0F) : (b >> 4);   // MAME numbers bits from the MSB
 }
@@ -165,10 +186,133 @@ void update_palette_entry(int entry) {
     set_single_palette_entry(entry, r, g, b);
 }
 
+inline u8 gfx_pixel_fast(const Gfx& g, const u8* blk, u32 code_bit, int x, int y) {
+    u32 bit = code_bit + g.lay->yoffs[y] + g.lay->xoffs[x];
+#ifdef __PS3__
+    u8 b = blk ? blk[(bit >> 3) & 16383u] : 0;
+#else
+    (void)blk;
+    u8 b = g.data[bit >> 3];
+#endif
+    if (g.lay->bpp == 8) return b;
+    return (bit & 4) ? (b & 0x0F) : (b >> 4);
+}
+
+inline const u8* gfx_tile_block(const Gfx& g, u32 code) {
+#ifdef __PS3__
+    return g.cache ? g.cache->block_ptr((code * g.lay->charinc) >> 3) : nullptr;
+#else
+    (void)g; (void)code;
+    return nullptr;
+#endif
+}
+
 // MAME updates entries on palette/tcram writes; recomputing everything once a frame gives
 // the same result for a whole-frame renderer.
-void update_all_palettes() {
+bool update_all_palettes() {
+#ifdef __PS3__
+    static u32 s_last_pal[0x1000];
+    static u32 s_last_ptc[12]; // only regs actually read by palette math: 0x14,0x18,0x1c,0x24,0x28..0x44
+    static bool s_pal_init = false;
+    static int s_bank_dr[16], s_bank_dg[16], s_bank_db[16];
+    static int s_f0r, s_f0g, s_f0b, s_f1r, s_f1g, s_f1b;
+    static u8 s_f0rm, s_f0gm, s_f0bm, s_f1rm, s_f1gm, s_f1bm;
+
+    u32 cur_ptc[12];
+    cur_ptc[0] = m_tcram[0x14 / 4];
+    cur_ptc[1] = m_tcram[0x18 / 4];
+    cur_ptc[2] = m_tcram[0x1c / 4];
+    cur_ptc[3] = m_tcram[0x24 / 4];
+    for (int i = 0; i < 8; i++) cur_ptc[4 + i] = m_tcram[0x28 / 4 + i];
+
+    const bool tc_changed = !s_pal_init || memcmp(s_last_ptc, cur_ptc, sizeof(cur_ptc)) != 0;
+    const bool pal_changed = !s_pal_init || memcmp(s_last_pal, m_paletteram, sizeof(s_last_pal)) != 0;
+    if (!tc_changed && !pal_changed) return false;
+
+    if (tc_changed) {
+        memcpy(s_last_ptc, cur_ptc, sizeof(cur_ptc));
+        const u32 m = cur_ptc[0];
+        const u32 f0 = cur_ptc[1], f1 = cur_ptc[2];
+        s_f0rm = (m >> 10) & 3; s_f0gm = (m >> 8) & 3; s_f0bm = (m >> 6) & 3;
+        s_f1rm = (m >> 4) & 3;  s_f1gm = (m >> 2) & 3; s_f1bm = (m >> 0) & 3;
+        s_f0r = (f0 >> 16) & 0xff; s_f0g = (f0 >> 8) & 0xff; s_f0b = f0 & 0xff;
+        s_f1r = (f1 >> 16) & 0xff; s_f1g = (f1 >> 8) & 0xff; s_f1b = f1 & 0xff;
+        for (int b = 0; b < 16; b++) s_bank_dr[b] = s_bank_dg[b] = s_bank_db[b] = 0;
+        const u32 bmode = cur_ptc[3];
+        for (int i = 0; i < 8; i++) {
+            const u32 tcdata = cur_ptc[4 + i];
+            const int bank = (tcdata >> 24) & 0x0f;
+            const u32 mode = (bmode >> (i << 1)) & 3;
+            const int bm = (tcdata >> 16) & 0xff, gm = (tcdata >> 8) & 0xff, rm = tcdata & 0xff;
+            if (mode == 2) { s_bank_dr[bank] += rm; s_bank_dg[bank] += gm; s_bank_db[bank] += bm; }
+            else if (mode == 3) { s_bank_dr[bank] -= rm; s_bank_dg[bank] -= gm; s_bank_db[bank] -= bm; }
+        }
+        // Clamp per-bank deltas accurately only when applied step-by-step (fallback to exact path if >1 modifier hits same bank)
+    }
+
+    auto apply_fade = [](int c, int fade, u8 mode) -> int {
+        if (mode == 1) { c += fade; return c > 255 ? 255 : c; }
+        if (mode == 3) { c -= fade; return c < 0 ? 0 : c; }
+        return c;
+    };
+
+    auto update_one_fast = [&](int entry) {
+        const u32 data = m_paletteram[entry];
+        const int bank = entry >> 8;
+        int r = (data >> 16) & 0xff, g = (data >> 8) & 0xff, b = data & 0xff;
+        // Exact per-modifier saturation if bank has modifiers
+        if (s_bank_dr[bank] | s_bank_dg[bank] | s_bank_db[bank]) {
+            const u32 bmode = cur_ptc[3];
+            for (int i = 0; i < 8; i++) {
+                const u32 tcdata = cur_ptc[4 + i];
+                if (((tcdata >> 24) & 0x0f) == (u32)bank) {
+                    const u32 mode = (bmode >> (i << 1)) & 3;
+                    const int bmod = (tcdata >> 16) & 0xff, gmod = (tcdata >> 8) & 0xff, rmod = tcdata & 0xff;
+                    if (mode == 2) {
+                        r = r + rmod > 255 ? 255 : r + rmod;
+                        g = g + gmod > 255 ? 255 : g + gmod;
+                        b = b + bmod > 255 ? 255 : b + bmod;
+                    } else if (mode == 3) {
+                        r = r - rmod < 0 ? 0 : r - rmod;
+                        g = g - gmod < 0 ? 0 : g - gmod;
+                        b = b - bmod < 0 ? 0 : b - bmod;
+                    }
+                }
+            }
+        }
+        pal_main[entry] = rgb(r, g, b);
+        pal_fade0[entry] = rgb(apply_fade(r, s_f0r, s_f0rm), apply_fade(g, s_f0g, s_f0gm), apply_fade(b, s_f0b, s_f0bm));
+        pal_fade1[entry] = rgb(apply_fade(r, s_f1r, s_f1rm), apply_fade(g, s_f1g, s_f1gm), apply_fade(b, s_f1b, s_f1bm));
+        for (int intensity = 0; intensity < 0x10; intensity++) {
+            const int add = intensity << 2;
+            int nr = r + add; if (nr > 255) nr = 255;
+            int ng = g + add; if (ng > 255) ng = 255;
+            int nb = b + add; if (nb > 255) nb = 255;
+            pal_3d[(intensity << 12) | entry] = rgb(
+                apply_fade(nr, s_f0r, s_f0rm),
+                apply_fade(ng, s_f0g, s_f0gm),
+                apply_fade(nb, s_f0b, s_f0bm));
+        }
+    };
+
+    if (tc_changed) {
+        memcpy(s_last_pal, m_paletteram, sizeof(s_last_pal));
+        s_pal_init = true;
+        for (int i = 0; i < 0x1000; i++) update_one_fast(i);
+        return true;
+    } else {
+        for (int i = 0; i < 0x1000; i++) {
+            if (m_paletteram[i] != s_last_pal[i]) {
+                s_last_pal[i] = m_paletteram[i];
+                update_one_fast(i);
+            }
+        }
+        return true;
+    }
+#else
     for (int i = 0; i < 0x1000; i++) update_palette_entry(i);
+    return true;
+#endif
 }
 
 inline u32 add_blend_r32(u32 d, u32 s) {
@@ -196,7 +340,11 @@ bool g_over_mode = false;      // drawing into g_over
 // bigger than the screen (1024 pixels or more) and the hardware just shows a 512-pixel window of
 // them, so the extra columns come from the same maths carried on past the screen edges. Columns
 // WIDE_M .. WIDE_M+511 are exactly the normal picture.
+#ifdef __PS3__
+constexpr int WIDE_M = 0, WIDE_W = VIDEO_W;
+#else
 constexpr int WIDE_M = HD_WIDE_MARGIN, WIDE_W = HD_LAYER_MAX_W;
+#endif
 u32 g_below_w[WIDE_W * VIDEO_H];
 u32 g_over_w[WIDE_W * VIDEO_H];
 bool g_wide_wanted = false;    // set by the high-resolution renderer (video_set_wide_layers)
@@ -249,8 +397,10 @@ int get_blend_mode(int tm) {
 }
 
 // One of MAME's 3 tilemaps per layer: 8x8 (128x128 tiles), 16x16 (128x128), 16x16 alt (256x64).
-struct TilemapKind { int tile_w, tile_h, cols, rows, size; };
-const TilemapKind TM_8x8 = {8, 8, 128, 128, 0}, TM_16x16 = {16, 16, 128, 128, 1}, TM_16x16_ALT = {16, 16, 256, 64, 1};
+struct TilemapKind { int tile_w, tile_h, cols, rows, size, w_shift, h_shift, w_mask, h_mask, col_shift; };
+const TilemapKind TM_8x8 = {8, 8, 128, 128, 0, 3, 3, 7, 7, 7};
+const TilemapKind TM_16x16 = {16, 16, 128, 128, 1, 4, 4, 15, 15, 7};
+const TilemapKind TM_16x16_ALT = {16, 16, 256, 64, 1, 4, 4, 15, 15, 8};
 
 // The decoded MAME get_tile_info for the last tile looked up. Neighbouring pixels are usually
 // in the same tile, so this skips re-decoding the tile entry for each pixel. (Speed only: the
@@ -258,14 +408,15 @@ const TilemapKind TM_8x8 = {8, 8, 128, 128, 0}, TM_16x16 = {16, 16, 128, 128, 1}
 struct TileCache {
     u32 index = 0xFFFFFFFFu;
     const Gfx* g = nullptr;
-    u32 code = 0, colorbase = 0;
+    const u8* blk = nullptr;
+    u32 code = 0, code_bit = 0, colorbase = 0;
     int flip = 0;
 };
 
 // MAME get_tile_info + pixmap lookup. Returns false for a transparent pixel.
 inline bool tilemap_pixel(int tm, const TilemapKind& k, u32 px, u32 py, u16& pen, TileCache& tc) {
-    const u32 col = px / k.tile_w, row = py / k.tile_h;
-    const u32 tile_index = row * k.cols + col;
+    const u32 col = px >> k.w_shift, row = py >> k.h_shift;
+    const u32 tile_index = (row << k.col_shift) | col;
     if (tile_index != tc.index) {
         tc.index = tile_index;
         u32 tileno = m_videoram[tile_index + (tm << 14)];
@@ -281,13 +432,15 @@ inline bool tilemap_pixel(int tm, const TilemapKind& k, u32 px, u32 py, u16& pen
         else             { if (bpp8) { gfxn = 3; code = tileno >> 3; color = pal >> 4; } else { gfxn = 2; code = tileno >> 2; color = pal; } }
         tc.g = &g_gfx[gfxn];
         tc.code = code % tc.g->elements;
+        tc.code_bit = tc.code * tc.g->lay->charinc;
+        tc.blk = gfx_tile_block(*tc.g, tc.code);
         tc.colorbase = tc.g->granularity * (color % tc.g->colors);
     }
     const Gfx& g = *tc.g;
-    int x = px % k.tile_w, y = py % k.tile_h;
-    if (tc.flip & 1) x = k.tile_w - 1 - x;    // TILE_FLIPX
-    if (tc.flip & 2) y = k.tile_h - 1 - y;    // TILE_FLIPY
-    const u8 p = gfx_pixel(g, tc.code, x, y);
+    int x = (int)(px & (u32)k.w_mask), y = (int)(py & (u32)k.h_mask);
+    if (tc.flip & 1) x = k.w_mask - x;    // TILE_FLIPX
+    if (tc.flip & 2) y = k.h_mask - y;    // TILE_FLIPY
+    const u8 p = gfx_pixel_fast(g, tc.blk, tc.code_bit, x, y);
     if (p == 0) return false;                  // transparent pen 0
     pen = (u16)(tc.colorbase + p);
     return true;
@@ -407,6 +560,55 @@ void tilemap_draw_roz_core_line(const Rect& cliprect, int tm, const TilemapKind&
 
     u32* dest = &g_draw[cliprect.min_y * g_stride + g_xoff + cliprect.min_x];
     u32 cx = startx, cy = starty;
+#ifdef __PS3__
+    // Fast path for flat 1:1 non-rotated non-mosaic opaque/blend tilemaps (most backgrounds/UI/text).
+    if (incxy == 0 && incyx == 0 && mosaic == 0 && drawformat == 1 && !g_over_mode && wraparound) {
+        const u32 sy = (cy >> 16) & ymask;
+        const u32 row = sy >> k.h_shift;
+        const int ty_base = (int)(sy & (u32)k.h_mask);
+        const u32 row_base = (row << k.col_shift);
+        const u32 layer_base = (u32)(tm << 14);
+        const bool bpp8 = (tileregs >> 10) & 1;
+        const bool remap = ((m_videoregs[0x01] >> 16) & 1) != 0;
+        const u32 rmask = m_videoregs[0x0b], ror = m_videoregs[0x0c];
+        const int gfxn = (k.size == 0) ? (bpp8 ? 1 : 0) : (bpp8 ? 3 : 2);
+        const Gfx& g = g_gfx[gfxn];
+        const Layout& lay = *g.lay;
+        u32 last_col = 0xFFFFFFFFu;
+        const u8* blk = nullptr;
+        u32 ybit = 0, cbase = 0;
+        int flipx = 0;
+        for (int x = cliprect.min_x; x <= cliprect.max_x; x++, dest++, cx += incxx) {
+            const u32 sx = (cx >> 16) & xmask;
+            const u32 col = sx >> k.w_shift;
+            if (col != last_col) {
+                last_col = col;
+                u32 tileno = m_videoram[row_base + col + layer_base];
+                const u32 pal = tileno >> 24;
+                const int flip = (tileno >> 22) & 3;
+                flipx = flip & 1;
+                if ((tileno >> 21) & 1) { if (remap) tileno = (tileno & rmask) | ror; }
+                tileno &= 0x1fffff;
+                u32 code = (k.size == 0) ? (bpp8 ? (tileno >> 1) : tileno) : (bpp8 ? (tileno >> 3) : (tileno >> 2));
+                u32 color = bpp8 ? (pal >> 4) : pal;
+                code %= g.elements;
+                const u32 code_bit = code * lay.charinc;
+                blk = g.cache ? g.cache->block_ptr(code_bit >> 3) : nullptr;
+                int ty = (flip & 2) ? (k.h_mask - ty_base) : ty_base;
+                ybit = code_bit + lay.yoffs[ty];
+                cbase = g.granularity * (color % g.colors);
+            }
+            if (!blk) continue;
+            int tx = (int)(sx & (u32)k.w_mask);
+            if (flipx) tx = k.w_mask - tx;
+            const u32 bit = ybit + lay.xoffs[tx];
+            const u8 b = blk[(bit >> 3) & 16383u];
+            const u8 p = bpp8 ? b : ((bit & 4) ? (b & 0x0F) : (b >> 4));
+            if (p) *dest = clut[cbase + p];
+        }
+        return;
+    }
+#endif
     // Mosaic blocks are counted from screen x = 0: when the line starts in the widescreen margin,
     // skip to the first block boundary so the blocks on screen stay where they are.
     int mosaic_counter = cliprect.min_x < 0 ? (-cliprect.min_x) % (mosaic + 1) : 0;
@@ -486,13 +688,15 @@ void zoom_transpen(int gfxn, u32 code, u32 color, int flipx, int flipy, s32 xpos
     s32 cursrcx = 0;
     if (flipx) { cursrcx = (dstwidth - 1) * dx; dx = -dx; }
     const int row = flipy ? ((15 - curyy) & 0xf) : (curyy & 0xf);
+    const u32 code_bit = code * g.lay->charinc;
+    const u8* blk = gfx_tile_block(g, code);
     u16* destptr = &m_sprite_bitmap[ypos * WIDE_W + WIDE_M];
     u16* destzptr = &m_sprite_zbuffer[ypos * WIDE_W + WIDE_M];
 
     for (s32 curx = 0; curx < (s32)dstwidth; curx++, cursrcx += dx) {
         const int xdrawpos = xpos + curx;
-        if (!mosaic) srcpix = gfx_pixel(g, code, (cursrcx >> 16) & 0xf, row);
-        else if (mosaic_count_x == 0) { srcpix = gfx_pixel(g, code, (cursrcx >> 16) & 0xf, row); mosaic_count_x = mosaic; }
+        if (!mosaic) srcpix = gfx_pixel_fast(g, blk, code_bit, (cursrcx >> 16) & 0xf, row);
+        else if (mosaic_count_x == 0) { srcpix = gfx_pixel_fast(g, blk, code_bit, (cursrcx >> 16) & 0xf, row); mosaic_count_x = mosaic; }
         else mosaic_count_x--;
         if (checkerboard) {   // like MAME, this overwrites srcpix (matters with mosaic)
             if (curx & 1) { if (!(ypos & 1)) srcpix = 0; }
@@ -581,7 +785,8 @@ void draw_sprites_buffer(int hud_shift = 0) {
     const int spriteoffsx = (m_spriteregs[1] >> 0) & 0xffff;
     const int spriteoffsy = (m_spriteregs[1] >> 16) & 0xffff;
     const bool zsort = !((m_spriteregs[0] >> 24) & 1);
-    for (auto& z : m_sprite_zbuffer) z = zsort ? 0x0000 : 0x07ff;
+    if (zsort) memset(m_sprite_zbuffer, 0, sizeof(m_sprite_zbuffer));
+    else for (auto& z : m_sprite_zbuffer) z = 0x07ff;
     g_sprite_jobs.clear();
     g_sprite_zsort = zsort;
 
@@ -628,7 +833,25 @@ void draw_sprites_buffer(int hud_shift = 0) {
                                  xflip, yflip, zval, blend, group, checkerboard, mosaic});
         currentsprite = nextsprite;
     }
+#ifdef __PS3__
+    // Sprite-major order on single-threaded PS3 keeps each sprite's 16 KB tile block hot in L1 cache!
+    const int ymin = g_visarea.min_y, ymax = g_visarea.max_y;
+    for (const SpriteJob& j : g_sprite_jobs) {
+        int y0 = std::max(ymin, j.ystart);
+        int y1 = std::min(ymax, j.ystart + j.height - 1);
+        for (int y = y0; y <= y1; y++) {
+            const int curyy = y - j.ystart;
+            const int realline = j.mosaic ? curyy - curyy % (j.mosaic + 1) : curyy;
+            const u32 full_srcpix_y2 = realline * j.dy;
+            const int used_ysource_pos = full_srcpix_y2 >> 16;
+            draw_sprite_line(used_ysource_pos & 0xf, (s16)y, (s16)j.xpos, j.chainx, j.dx, used_ysource_pos >> 4, j.chaini,
+                             j.currentsprite, j.chainy, j.xflip, j.yflip, j.zval, g_sprite_zsort, j.blend, j.group,
+                             j.checkerboard, j.mosaic);
+        }
+    }
+#else
     run_lines(g_visarea.min_y, g_visarea.max_y, draw_sprites_line);
+#endif
 }
 
 void mixsprites_test(u16 priority, int y) {
@@ -685,6 +908,9 @@ class LinePool {
 public:
     void run(int y0, int y1, const std::function<void(int)>& fn) {
         if (y1 < y0) return;
+#ifdef __PS3__
+        for (int y = y0; y <= y1; y++) fn(y);
+#else
         start_workers();
         if (m_workers.empty()) { for (int y = y0; y <= y1; y++) fn(y); return; }
         {
@@ -696,7 +922,9 @@ public:
         std::unique_lock<std::mutex> lk(m_mu);
         m_done_cv.wait(lk, [&] { return m_busy == 0; });
         m_fn = nullptr;
+#endif
     }
+#ifndef __PS3__
     ~LinePool() {
         { std::lock_guard<std::mutex> lk(m_mu); m_quit = true; m_gen++; }
         m_cv.notify_all();
@@ -739,6 +967,7 @@ private:
     int m_last = 0, m_busy = 0;
     uint64_t m_gen = 0;
     bool m_quit = false, m_started = false;
+#endif
 };
 LinePool g_lines;
 void run_lines(int y0, int y1, const std::function<void(int)>& fn) { g_lines.run(y0, y1, fn); }
@@ -763,30 +992,39 @@ void draw_front_layers() { g_lines.run(g_visarea.min_y, g_visarea.max_y, draw_fr
 void draw_to_wide(u32* buf) { g_draw = buf; g_stride = WIDE_W; g_xoff = WIDE_M; g_ext = WIDE_M; }
 void draw_to_picture() { g_draw = g_bitmap; g_stride = VIDEO_W; g_xoff = 0; g_ext = 0; g_over_mode = false; }
 
+#ifdef __PS3__
+double g_vp_pal = 0, g_vp_spr = 0, g_vp_bg = 0, g_vp_d3 = 0, g_vp_fg = 0, g_vp_clr = 0, g_vp_rsx = 0;
+#define VP_T0() auto _vp_t0 = std::chrono::steady_clock::now()
+#define VP_ADD(acc) acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - _vp_t0).count()
+#else
+#define VP_T0() do {} while (0)
+#define VP_ADD(acc) do {} while (0)
+#endif
+
 void screen_update(bool split) {
     g_layers_ok = false;
     update_visarea();
-    update_all_palettes();
+    { VP_T0(); update_all_palettes(); VP_ADD(g_vp_pal); }
     const u32 fill = (fbcontrol(0) & 0x01) ? pal_main[0] : BLACK;
-    for (auto& p : g_bitmap) p = fill;
+    if (fill == 0) memset(g_bitmap, 0, sizeof(g_bitmap));
+    else for (auto& p : g_bitmap) p = fill;
     if (m_screen_dis) return;
 
     // Widescreen layers: only when the picture uses the whole screen width.
     const bool wide = split && g_wide_wanted && g_visarea.min_x == 0 && g_visarea.max_x == VIDEO_W - 1;
     g_layers_wide = wide;
     g_spr_ext = wide ? WIDE_M : 0;
-    // An arena scene: a perspective floor (an enabled tilemap in line mode) that isn't faded to
-    // black. (On the style-intro screens the arena is there but blacked out, and the opponent
-    // waits just off screen: those keep the arcade shape.)
     g_arena = false;
+#ifndef __PS3__
     for (int j = 0; j < 4; j++) {
         const u16 r = get_tileregs(j);
         if (!((r >> 6) & 1) || ((r >> 11) & 1) || (m_videoregs[0x00] & 0x00010000)) continue;
         const u32* clut = tilemap_clut(j);
         for (int i = 0; i < 0x1000 && !g_arena; i++) if (clut[i]) g_arena = true;
     }
+#endif
 
-    draw_sprites_buffer();
+    { VP_T0(); draw_sprites_buffer(); VP_ADD(g_vp_spr); }
     if ((m_tcram[0x24 / 4] >> 17) & 1) return;
 
     if (wide) {
@@ -798,8 +1036,6 @@ void screen_update(bool split) {
         for (int y = 0; y < VIDEO_H; y++) memcpy(&g_bitmap[y * VIDEO_W], &g_below_w[y * WIDE_W + WIDE_M], VIDEO_W * sizeof(u32));
         draw_3d_layer();
         draw_front_layers();
-        // HUD at the screen edges: the sprites once more, with the fight display's side parts moved
-        // out, for the wide front layer only (the normal picture above is finished and untouched).
         if (g_hud_shift_wanted > 0 && g_arena) draw_sprites_buffer(std::min(g_hud_shift_wanted, WIDE_M));
         memset(g_over_w, 0, sizeof(g_over_w));
         draw_to_wide(g_over_w); g_over_mode = true;
@@ -809,10 +1045,10 @@ void screen_update(bool split) {
         return;
     }
 
-    g_lines.run(g_visarea.min_y, g_visarea.max_y, draw_back_line);
+    { VP_T0(); g_lines.run(g_visarea.min_y, g_visarea.max_y, draw_back_line); VP_ADD(g_vp_bg); }
     if (split) memcpy(g_below, g_bitmap, sizeof(g_below));
-    draw_3d_layer();
-    draw_front_layers();
+    { VP_T0(); draw_3d_layer(); VP_ADD(g_vp_d3); }
+    { VP_T0(); draw_front_layers(); VP_ADD(g_vp_fg); }
 
     if (split) {
         // Same front layers again, into the separate layer for the high-resolution compositor.
@@ -879,6 +1115,22 @@ bool video_build_sprite_picture(const SpritePiece* pieces, int count, const uint
 
 extern "C" void video_init(const char* rom_dir) {
     std::string d = std::string(rom_dir) + "/sams64_2/";
+#ifdef __PS3__
+    ps3_subsys_set(PS3_SYS_VIDEO2D, PS3_STATE_INITING, "uploading 144MB gfx ROMs -> RSX GDDR3 VRAM");
+    if (!ps3_rsx_upload_vram_roms(d.c_str()))
+        hw_fatal("failed to upload graphics ROMs to RSX VRAM from %s", d.c_str());
+
+    auto mkv = [](uint64_t size_bytes, const Layout& l, u32 gran, u32 colors) {
+        return Gfx{nullptr, nullptr, &l, (u32)(size_bytes * 8 / l.charinc), gran, colors};
+    };
+    g_gfx[0] = mkv(0x4000000, hng64_8x8x4_tilelayout, 16, 0x100);
+    g_gfx[1] = mkv(0x4000000, hng64_8x8x8_tilelayout, 256, 0x10);
+    g_gfx[2] = mkv(0x4000000, hng64_16x16x4_tilelayout, 16, 0x100);
+    g_gfx[3] = mkv(0x4000000, hng64_16x16x8_tilelayout, 256, 0x10);
+    g_gfx[4] = mkv(0x4000000, hng64_16x16x4_spritelayout, 16, 0x100);
+    g_gfx[5] = mkv(0x4000000, hng64_16x16x8_spritelayout, 256, 0x10);
+    ps3_subsys_set(PS3_SYS_VIDEO2D, PS3_STATE_RUNNING, "RSX 2D+SPR active (128MB GDDR3 VRAM)");
+#else
     // Samurai Shodown 64: Warriors Rage: scroll 64 MB, sprites 64 MB (MAME ROM_START(sams64_2)).
     g_scrtile.assign(0x4000000, 0);
     load_interleaved(g_scrtile, d + "005sc01a.97", 0x0000000, 2);
@@ -905,6 +1157,7 @@ extern "C" void video_init(const char* rom_dir) {
     g_gfx[3] = mk(g_scrtile, hng64_16x16x8_tilelayout, 256, 0x10);
     g_gfx[4] = mk(g_sprtile, hng64_16x16x4_spritelayout, 16, 0x100);
     g_gfx[5] = mk(g_sprtile, hng64_16x16x8_spritelayout, 256, 0x10);
+#endif
 
     m_videoram = hw_phys_words(0x20100000);
     m_videoregs = hw_phys_words(0x20190000);
@@ -984,7 +1237,320 @@ bool video_hd_layers(HdLayers* out) {
     return true;
 }
 
+#ifdef __PS3__
+static int ps3_tilemap_clut_row(int tm) {
+    if ((get_tileregs(tm) >> 7) & 1) {
+        const bool l1 = (get_tileregs(tm) >> 5) & 1;
+        const u32 sel = (m_tcram[0x14 / 4] >> 16);
+        const bool use_fade1 = l1 ? ((sel >> 1) & 1) : (sel & 1);
+        return use_fade1 ? 2 : 1;
+    }
+    return 0;
+}
+
+static void ps3_build_roz_table(int tm, u8 mosaic, u32* out_4x448) {
+    const u16 scrollbase = get_scrollbase(tm);
+    const u16 tileregs = get_tileregs(tm);
+    const u8 not_line_mode = (tileregs & 0x0800) >> 11;
+    auto vr = [&](u32 byte_off) { return (s32)m_videoram[byte_off / 4]; };
+    auto apply_line = [](u32 base, u32 value, u32 step) -> u32 {
+        return ((value & 0xff) == 0x00) ? value : (base + (value & ~u32(0xff)) + step);
+    };
+
+    for (int y = 0; y < VIDEO_H; y++) {
+        int src_y = (y / (mosaic + 1)) * (mosaic + 1);
+        int xinc = 0, xinc2 = 0, yinc = 0, yinc2 = 0;
+        s32 xtopleft = 0, ytopleft = 0;
+        if (not_line_mode) {
+            if (m_videoregs[0x00] & 0x04000000) {
+                xtopleft = vr(0x40000 + (scrollbase << 4));
+                const s32 xalt = vr(0x40004 + (scrollbase << 4));
+                const s32 xmiddle = vr(0x40010 + (scrollbase << 4));
+                ytopleft = vr(0x40008 + (scrollbase << 4));
+                const s32 yalt = vr(0x40018 + (scrollbase << 4));
+                const s32 ymiddle = vr(0x4000c + (scrollbase << 4));
+                xinc = (xmiddle - xtopleft) / 512;
+                yinc = (ymiddle - ytopleft) / 512;
+                xinc2 = (xalt - xtopleft) / 512;
+                yinc2 = (yalt - ytopleft) / 512;
+            } else {
+                s32 xmiddle, ymiddle;
+                if (m_videoregs[0x00] & 0x00010000) {
+                    xtopleft = 0; xmiddle = 256 << 16; ytopleft = 0; ymiddle = 256 << 16;
+                } else {
+                    xtopleft = vr(0x40000 + (scrollbase << 4));
+                    xmiddle = vr(0x40004 + (scrollbase << 4));
+                    ytopleft = vr(0x40008 + (scrollbase << 4));
+                    ymiddle = vr(0x4000c + (scrollbase << 4));
+                }
+                xinc = (xmiddle - xtopleft) / 512;
+                yinc = (ymiddle - ytopleft) / 512;
+            }
+        } else {
+            s32 xmiddle, ymiddle;
+            if (m_videoregs[0x00] & 0x00010000) {
+                xtopleft = 0; xmiddle = 256 << 16; ytopleft = 0; ymiddle = 256 << 16;
+            } else {
+                u16 line = (u16)src_y;
+                xtopleft = vr(0x40000 + (scrollbase << 4));
+                xmiddle = vr(0x40004 + (scrollbase << 4));
+                ytopleft = vr(0x40008 + (scrollbase << 4));
+                ymiddle = vr(0x4000c + (scrollbase << 4));
+                u32 xtopleft2 = vr(0x40000 + (line * 0x10) + (scrollbase << 4));
+                u32 xmiddle2 = vr(0x40004 + (line * 0x10) + (scrollbase << 4));
+                u32 ytopleft2 = vr(0x40008 + (line * 0x10) + (scrollbase << 4));
+                u32 ymiddle2 = vr(0x4000c + (line * 0x10) + (scrollbase << 4));
+                xtopleft = (s32)apply_line((u32)xtopleft, xtopleft2, 0);
+                xmiddle = (s32)apply_line((u32)xmiddle, xmiddle2, 0);
+                ytopleft = (s32)apply_line((u32)ytopleft, ytopleft2, u32(line) << 16);
+                ymiddle = (s32)apply_line((u32)ymiddle, ymiddle2, u32(line) << 16);
+            }
+            if (m_videoregs[0x00] & 0x04000000) {
+                xinc = (xmiddle - xtopleft) / 512; yinc = 0; xinc2 = 0; yinc2 = (ymiddle - ytopleft) / 512;
+            } else {
+                xinc = (xmiddle - xtopleft) / 512; yinc = (ymiddle - ytopleft) / 512; xinc2 = 0; yinc2 = 0;
+            }
+        }
+        const u32 incxx = (u32)(xinc << 1);
+        const u32 incxy = (u32)(yinc2 << 1);
+        const u32 incyx = (u32)(xinc2 << 1);
+        const u32 incyy = (u32)(yinc << 1);
+        u32 startx = (u32)xtopleft + (u32)src_y * incyx;
+        u32 starty = (u32)ytopleft + (u32)src_y * incyy;
+        out_4x448[y * 4 + 0] = startx;
+        out_4x448[y * 4 + 1] = starty;
+        out_4x448[y * 4 + 2] = incxx;
+        out_4x448[y * 4 + 3] = incxy;
+    }
+}
+
+extern "C" float ps3_rsx_update_wide_state(bool arena, bool full_vis);
+extern "C" bool video3d_arena(void);
+
+// Match ReSho64-2 HUD edge-shift rules (video.cpp:622-649) for 16:9 widescreen fights.
+static int ps3_hud_shift_for(int x, int y, int w, int h, int shift, bool display_group) {
+    if (x < 256 && x + w > 256) return 0; // across center
+    const int cx = x + w / 2;
+    if (y + h <= 72 || (display_group && y < 72 && y + h <= 100)) return cx < 224 ? -shift : cx >= 288 ? shift : 0;
+    if (y + h <= 260) return x + w <= 72 ? -shift : x >= 440 ? shift : 0;
+    if (y >= 360) return cx < 256 ? -shift : shift;
+    return 0;
+}
+
+static bool ps3_hud_on_screen(void) {
+    const int spriteoffsx = (m_spriteregs[1] >> 0) & 0xffff, spriteoffsy = (m_spriteregs[1] >> 16) & 0xffff;
+    bool left = false, right = false;
+    int cur = 0;
+    while (cur < (0xc000 / 4) / 8) {
+        const u32* s = &m_spriteram[cur * 8];
+        const int chainy = s[2] & 0xf, chainx = (s[2] & 0xf0) >> 4;
+        const int next = !(s[2] & 0x100) ? cur + 1 : cur + (chainx + 1) * (chainy + 1);
+        const u32 zoomx = s[1] & 0xffff, zoomy = s[1] >> 16;
+        if (zoomx && zoomy && ((s[4] >> 20) & 7) == 2 && chainx >= 9) {
+            const int x = sext((s16)((s[0] & 0xffff) + spriteoffsx), 10), y = sext((s16)((s[0] >> 16) + spriteoffsy), 10);
+            if (y >= 16 && y < 72) { if (x < 200) left = true; else right = true; }
+        }
+        cur = next;
+    }
+    return left && right;
+}
+
+static void ps3_video_frame_rsx(void) {
+    update_visarea();
+    bool pal_dirty;
+    { VP_T0(); pal_dirty = update_all_palettes(); VP_ADD(g_vp_pal); }
+    const u32 fill = (fbcontrol(0) & 0x01) ? pal_main[0] : BLACK;
+    const bool screen_dis = m_screen_dis || (((m_tcram[0x24 / 4] >> 17) & 1) != 0);
+
+    // Arena scene detection (matching ReSho64-2): perspective floor tilemap OR 3D camera arena window.
+    g_arena = false;
+    if (!screen_dis) {
+        for (int j = 0; j < 4 && !g_arena; j++) {
+            const u16 r = get_tileregs(j);
+            if (!((r >> 6) & 1) || ((r >> 11) & 1) || (m_videoregs[0x00] & 0x00010000)) continue;
+            const int crow = ps3_tilemap_clut_row(j);
+            const u32* clut = (crow == 2) ? pal_fade1 : (crow == 1) ? pal_fade0 : pal_main;
+            for (int i = 0; i < 0x1000; i++) {
+                if (clut[i] & 0x00FFFFFFu) { g_arena = true; break; }
+            }
+        }
+        if (video3d_arena()) g_arena = true;
+    }
+    const bool full_vis = (g_visarea.min_x == 0 && g_visarea.max_x == VIDEO_W - 1);
+    const float wide_k = ps3_rsx_update_wide_state(g_arena, full_vis);
+    const bool wide_active = (wide_k > 1.001f);
+    const int wide_ext = wide_active ? (int)((wide_k - 1.0f) * 256.0f + 0.5f) : 0;
+    const int hud_shift = (wide_active && ps3_hud_on_screen()) ? wide_ext : 0;
+
+    static u32 s_roz[4][VIDEO_H * 4];
+    static std::vector<Ps3RsxSpriteQuad> s_spr;
+    if (s_spr.capacity() < 1024) s_spr.reserve(1024);
+    s_spr.clear();
+
+    uint8_t layer_prio[4] = {};
+    uint8_t layer_enabled[4] = {};
+    Ps3RsxTileLayer layers[4] = {};
+
+    const int global_dimensions = (m_videoregs[0x00] & 0x03000000) >> 24;
+    const int remap_on = ((m_videoregs[0x01] >> 16) & 1) != 0;
+    const u32 remap_mask = m_videoregs[0x0b], remap_or = m_videoregs[0x0c];
+
+    if (!screen_dis) {
+        for (int tm = 0; tm < 4; tm++) {
+            const u16 tr = get_tileregs(tm);
+            layer_prio[tm] = (uint8_t)(tr & 0x1f);
+            layer_enabled[tm] = (uint8_t)((tr >> 6) & 1);
+            if (!layer_enabled[tm]) continue;
+            const u8 mosaic = (tr & 0xf000) >> 12;
+            const u8 big = (tr >> 9) & 1;
+            const u8 wrap = (tr >> 8) & 1;
+            const u8 bpp8 = (tr >> 10) & 1;
+            const TilemapKind& k = global_dimensions == 0 ? (big ? TM_16x16 : TM_8x8) : (big ? TM_16x16_ALT : TM_8x8);
+            const int gfxn = (k.size == 0) ? (bpp8 ? 1 : 0) : (bpp8 ? 3 : 2);
+            const Gfx& g = g_gfx[gfxn];
+            ps3_build_roz_table(tm, mosaic, s_roz[tm]);
+            Ps3RsxTileLayer& L = layers[tm];
+            L.vram = m_videoram + (tm << 14);
+            L.roz = s_roz[tm];
+            L.tm = tm;
+            L.tm_w = k.cols * k.tile_w;
+            L.tm_h = k.rows * k.tile_h;
+            L.cols = k.cols;
+            L.tile_size = k.tile_w;
+            L.bpp8 = bpp8;
+            L.wrap = wrap;
+            L.clut_row = ps3_tilemap_clut_row(tm);
+            L.mosaic = mosaic;
+            L.blend_mode = get_blend_mode(tm);
+            L.remap_on = remap_on;
+            L.remap_mask = remap_mask;
+            L.remap_or = remap_or;
+            L.num_elements = (int)g.elements;
+            L.granularity = (int)g.granularity;
+            L.num_colors = (int)g.colors;
+        }
+
+        // Gather visible sprite tile quads for RSX GPU
+        VP_T0();
+        const int spriteoffsx = (m_spriteregs[1] >> 0) & 0xffff;
+        const int spriteoffsy = (m_spriteregs[1] >> 16) & 0xffff;
+        const bool zsort = !((m_spriteregs[0] >> 24) & 1);
+        const u8 zoom_shift = ((m_spriteregs[0] >> 27) & 1) ? 4 : 8;
+        int currentsprite = 0;
+        u32 prev_zoomx = 0xFFFFFFFFu, prev_zoomy = 0xFFFFFFFFu;
+        float tw = 0.0f, th = 0.0f;
+        const float min_xf = (float)g_visarea.min_x - (float)wide_ext;
+        const float max_xf = (float)g_visarea.max_x + (float)wide_ext;
+        const float min_yf = (float)g_visarea.min_y, max_yf = (float)g_visarea.max_y;
+        while (currentsprite < (0xc000 / 4) / 8) {
+            const u32* s = &m_spriteram[currentsprite * 8];
+            const u16 zval = (s[2] & 0x07ff0000) >> 16;
+            const u32 zoomy = (s[1] & 0xffff0000) >> 16;
+            const u32 zoomx = (s[1] & 0x0000ffff) >> 0;
+            const int chainy = s[2] & 0x0000000f;
+            const int chainx = (s[2] & 0x000000f0) >> 4;
+            const int chaini = s[2] & 0x00000100;
+            const int nextsprite = !chaini ? currentsprite + 1 : currentsprite + ((chainx + 1) * (chainy + 1));
+            if (!zoomx || !zoomy || (zsort && zval == 0)) { currentsprite = nextsprite; continue; }
+
+            s16 ypos = (s[0] & 0xffff0000) >> 16;
+            s16 xpos = (s[0] & 0x0000ffff) >> 0;
+            xpos = (s16)sext(xpos + spriteoffsx, 10);
+            ypos = (s16)sext(ypos + spriteoffsy, 10);
+
+            const bool blend = (s[4] & 0x00800000) != 0;
+            const u16 group = (s[4] & 0x00700000) >> 8;
+            const int yflip = (s[4] & 0x01000000) >> 24;
+            const int xflip = (s[4] & 0x02000000) >> 25;
+
+            if (zoomx != prev_zoomx) { tw = 1048576.0f / (float)(zoomx << zoom_shift); prev_zoomx = zoomx; }
+            if (zoomy != prev_zoomy) { th = 1048576.0f / (float)(zoomy << zoom_shift); prev_zoomy = zoomy; }
+
+            float spr_xpos = (float)xpos;
+            float spr_tw = tw;
+            if (wide_active) {
+                const int spr_w = (int)((chainx + 1) * tw + 0.999f);
+                const int spr_h = (int)((chainy + 1) * th + 0.999f);
+                // Hide group-2 HUD sprites parked off-screen by the game (e.g., tap icon at x=-152).
+                if (group == 0x2000 && (xpos + spr_w <= 0 || xpos >= VIDEO_W)) {
+                    currentsprite = nextsprite;
+                    continue;
+                }
+                if (spr_w >= VIDEO_W && spr_h >= (VIDEO_H * 3) / 4) {
+                    // Full-screen super/round flash: stretch across 16:9 width.
+                    spr_xpos = 256.0f + ((float)xpos - 256.0f) * wide_k;
+                    spr_tw = tw * wide_k;
+                } else if (hud_shift && group < 0x4000) {
+                    spr_xpos += (float)ps3_hud_shift_for(xpos, ypos, spr_w, spr_h, hud_shift, group == 0x2000);
+                }
+            }
+
+            const float u0 = xflip ? 1.0f : 0.0f, u1 = xflip ? 0.0f : 1.0f;
+            const float v0 = yflip ? 1.0f : 0.0f, v1 = yflip ? 0.0f : 1.0f;
+            const float zf = (float)zval * (1.0f / 2048.0f);
+            const uint8_t prio = (uint8_t)((group >> 12) & 7);
+
+            for (int ty = 0; ty <= chainy; ty++) {
+                float qy0 = (float)ypos + ty * th;
+                float qy1 = qy0 + th;
+                if (qy1 <= min_yf || qy0 > max_yf) continue;
+                for (int tx = 0; tx <= chainx; tx++) {
+                    float qx0 = spr_xpos + tx * spr_tw;
+                    float qx1 = qx0 + spr_tw;
+                    if (qx1 <= min_xf || qx0 > max_xf) continue;
+                    u32 tileno; u16 pal; u8 gfxregion;
+                    get_tile_details(chaini, (u16)currentsprite, (u8)tx, (u8)ty, (u8)chainx, (u8)chainy, xflip != 0, yflip != 0, tileno, pal, gfxregion);
+                    const Gfx& g = g_gfx[gfxregion];
+                    const u32 tn = (tileno >= g.elements) ? (tileno % g.elements) : tileno;
+                    const u32 pl = (pal >= g.colors) ? (pal % g.colors) : pal;
+                    Ps3RsxSpriteQuad q;
+                    q.x0 = qx0; q.y0 = qy0; q.x1 = qx1; q.y1 = qy1;
+                    q.u0 = u0; q.v0 = v0; q.u1 = u1; q.v1 = v1;
+                    q.z = zf;
+                    q.code = (float)tn;
+                    q.colorBase = (float)(g.granularity * pl);
+                    q.is4bpp = (gfxregion == 4) ? 1 : 0;
+                    q.blend = blend ? 1 : 0;
+                    q.prio = prio;
+                    q.pad = 0;
+                    s_spr.push_back(q);
+                }
+            }
+            currentsprite = nextsprite;
+        }
+        VP_ADD(g_vp_spr);
+    }
+
+    const bool enable_3d = !(fbcontrol(0) & 0x01) && (g_visarea.max_y - g_visarea.min_y) > 0;
+    const u32 pal3d_base = ((m_tcram[0x4c / 4] >> 16) & 1) ? 0x800u : 0x000u;
+    int xscroll = (int)(m_fbscroll0() >> 21);
+    if (xscroll & 0x400) xscroll -= 0x800;
+    xscroll += 256;
+    const bool zsort = !((m_spriteregs[0] >> 24) & 1);
+    const bool spr_half = ((m_tcram[0x4c / 4] >> 16) & 1) != 0;
+
+    if (!g_video_cfg.headless) {
+        ps3_fe_tick_overlay();
+        ps3_rsx_render_frame(
+            fill, screen_dis,
+            pal_main, pal_fade0, pal_fade1, pal_3d, pal_dirty,
+            enable_3d, pal3d_base, xscroll,
+            g_visarea.min_x, g_visarea.max_x, g_visarea.min_y, g_visarea.max_y,
+            layer_prio, layer_enabled, layers,
+            s_spr.data(), (uint32_t)s_spr.size(),
+            zsort, spr_half
+        );
+    }
+
+    if ((m_tcram[0x50 / 4] >> 16) & 1) { VP_T0(); video3d_clear(); VP_ADD(g_vp_clr); }
+}
+#endif
+
 extern "C" void video_frame(void) {
+#ifdef __PS3__
+    ps3_video_frame_rsx();
+    return;
+#endif
     // The high-resolution renderer needs the picture split around the 3D layer, plus this
     // frame's 3D triangles (taken before the vblank clear below). Rendering only: game state
     // and the 512x448 picture are unchanged either way.
@@ -1006,7 +1572,7 @@ extern "C" void video_frame(void) {
     }
     if (hd) video3d_hd_snapshot();
     // MAME screen_vblank: at the start of vblank, clear the 3D buffers if tcram 0x50 bit 16 is set.
-    if ((m_tcram[0x50 / 4] >> 16) & 1) video3d_clear();
+    if ((m_tcram[0x50 / 4] >> 16) & 1) { VP_T0(); video3d_clear(); VP_ADD(g_vp_clr); }
 
     const uint32_t frame = hw_frame_number();
     bool dump = g_video_cfg.dump_dir && ((g_video_cfg.dump_every && frame % g_video_cfg.dump_every == 0) ||
@@ -1018,5 +1584,24 @@ extern "C" void video_frame(void) {
     }
 
     // Show it (paced to ~59.43 Hz). While the pause menu is open this doesn't return, so the game stops.
-    if (!g_video_cfg.headless) fe_present_frame(g_bitmap, VIDEO_W, VIDEO_H);
+    if (!g_video_cfg.headless) { VP_T0(); fe_present_frame(g_bitmap, VIDEO_W, VIDEO_H); VP_ADD(g_vp_rsx); }
 }
+
+#ifdef __PS3__
+extern "C" void ps3_video_cache_stats(uint64_t* sc_h, uint64_t* sc_m, uint64_t* sp_h, uint64_t* sp_m) {
+    if (sc_h) *sc_h = g_scrtile_cache.hits();
+    if (sc_m) *sc_m = g_scrtile_cache.misses();
+    if (sp_h) *sp_h = g_sprtile_cache.hits();
+    if (sp_m) *sp_m = g_sprtile_cache.misses();
+}
+extern "C" void ps3_video_subprof_take(double* pal, double* spr, double* bg, double* d3, double* fg, double* clr, double* rsx) {
+    if (pal) *pal = g_vp_pal * 1000.0;
+    if (spr) *spr = g_vp_spr * 1000.0;
+    if (bg)  *bg  = g_vp_bg * 1000.0;
+    if (d3)  *d3  = g_vp_d3 * 1000.0;
+    if (fg)  *fg  = g_vp_fg * 1000.0;
+    if (clr) *clr = g_vp_clr * 1000.0;
+    if (rsx) *rsx = g_vp_rsx * 1000.0;
+    g_vp_pal = g_vp_spr = g_vp_bg = g_vp_d3 = g_vp_fg = g_vp_clr = g_vp_rsx = 0;
+}
+#endif

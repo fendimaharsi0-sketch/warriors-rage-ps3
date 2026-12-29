@@ -1,0 +1,180 @@
+// HNG64 2D Hardware Tilemap Specialized Fragment Shader Template (RSX NV40 / fp40)
+// Expanded by embed_rsx_shaders.py for {TILE_SZ=8,16} x {BPP8=0,1} x {FAST_ROZ=0,1}.
+//   u0: (tmW, tmH, invTmW, invTmH)
+//   u1: (invCols, wraparound[0|1], clutRowNorm, mosaicStep)
+//   u2: (invMosaicStep, invRows, invNumElements, numElements)
+//   u3: (granularity, numColors, invNumColors, alphaOut)
+//   u4: (sx0, sy0, incX, incY)  [only when FAST_ROZ == 1]
+
+#if FAST_ROZ == 0
+float decode16_16(float4 c) {
+    float b0 = floor(c.a * 255.0 + 0.5);
+    float b1 = floor(c.r * 255.0 + 0.5);
+    float b2 = floor(c.g * 255.0 + 0.5);
+    float b3 = floor(c.b * 255.0 + 0.5);
+    float hi = b0 * 256.0 + b1;
+    if (hi >= 32768.0) hi -= 65536.0;
+    return hi + (b2 * 256.0 + b3) * 0.0000152587890625;
+}
+#endif
+
+float pickByte(float4 w, float lane) {
+    float4 m = float4(abs(float4(lane, lane, lane, lane) - float4(0.0, 1.0, 2.0, 3.0)) < 0.5);
+    return floor(dot(w.argb, m) * 255.0 + 0.5);
+}
+
+float4 main(
+    float2 inUV : TEXCOORD0,
+    uniform sampler2D scrtile : TEXUNIT0,
+    uniform sampler2D tilemap : TEXUNIT1,
+    uniform sampler2D palTex  : TEXUNIT2,
+#if FAST_ROZ == 0
+    uniform sampler2D rozTex  : TEXUNIT3,
+#endif
+    uniform float4 u0,
+    uniform float4 u1,
+    uniform float4 u2,
+    uniform float4 u3
+#if FAST_ROZ == 1
+    , uniform float4 u4
+#endif
+) : COLOR {
+    float screenX = floor(inUV.x * 512.0);
+    float screenY = floor(inUV.y * 448.0);
+
+#if FAST_ROZ == 1
+    float sx = u4.x + screenX * u4.z;
+    float sy = u4.y + screenY * u4.w;
+#else
+    float mx = floor(screenX * u2.x) * u1.w;
+    float vLine = (screenY + 0.5) * 0.002232142857;
+    float sx0 = decode16_16(tex2D(rozTex, float2(0.125, vLine)));
+    float sy0 = decode16_16(tex2D(rozTex, float2(0.375, vLine)));
+    float ix  = decode16_16(tex2D(rozTex, float2(0.625, vLine)));
+    float iy  = decode16_16(tex2D(rozTex, float2(0.875, vLine)));
+    float sx = sx0 + mx * ix;
+    float sy = sy0 + mx * iy;
+#endif
+
+    if (u1.y > 0.5) {
+        sx = sx - floor(sx * u0.z) * u0.x;
+        sy = sy - floor(sy * u0.w) * u0.y;
+    } else {
+        if (sx < 0.0 || sx >= u0.x || sy < 0.0 || sy >= u0.y) discard;
+    }
+
+    sx = floor(sx);
+    sy = floor(sy);
+#if TILE_SZ == 8
+    float col = floor(sx * 0.125);
+    float row = floor(sy * 0.125);
+#else
+    float col = floor(sx * 0.0625);
+    float row = floor(sy * 0.0625);
+#endif
+    float4 tword = tex2D(tilemap, float2((col + 0.5) * u1.x, (row + 0.5) * u2.y));
+
+    float b0 = floor(tword.a * 255.0 + 0.5);
+    float b1 = floor(tword.r * 255.0 + 0.5);
+    float b2 = floor(tword.g * 255.0 + 0.5);
+    float b3 = floor(tword.b * 255.0 + 0.5);
+
+    float flip = floor(b1 * 0.015625);
+    float flipY = floor(flip * 0.5);
+    float flipX = flip - flipY * 2.0;
+
+    float b1_lo = b1 - floor(b1 * 0.03125) * 32.0;
+    float tileno = b1_lo * 65536.0 + b2 * 256.0 + b3;
+
+#if TILE_SZ == 8
+    float tx = sx - col * 8.0;
+    float ty = sy - row * 8.0;
+    tx = lerp(tx, 7.0 - tx, flipX);
+    ty = lerp(ty, 7.0 - ty, flipY);
+#else
+    float tx = sx - col * 16.0;
+    float ty = sy - row * 16.0;
+    tx = lerp(tx, 15.0 - tx, flipX);
+    ty = lerp(ty, 15.0 - ty, flipY);
+#endif
+
+    float color = b0;
+    float wordBase, wordOff, lane;
+#if BPP8 == 0
+    float odd4;
+#endif
+
+#if TILE_SZ == 8
+  #if BPP8 == 1
+    float code = floor(tileno * 0.5);
+    color = floor(b0 * 0.0625);
+    code = code - floor(code * u2.z) * u2.w;
+    wordBase = code * 16.0;
+    float txQ = floor(tx * 0.25);
+    float rx = tx - txQ * 4.0;
+    wordOff = ty + txQ * 8.0;
+    float p1 = floor(rx * 0.5);
+    float p0 = rx - p1 * 2.0;
+    lane = 3.0 - p1 - p0 * 2.0;
+  #else
+    float code = tileno - floor(tileno * u2.z) * u2.w;
+    wordBase = code * 8.0;
+    wordOff = ty;
+    float pair = floor(tx * 0.5);
+    odd4 = tx - pair * 2.0;
+    float p1 = floor(pair * 0.5);
+    float p0 = pair - p1 * 2.0;
+    lane = 3.0 - p1 - p0 * 2.0;
+  #endif
+#else
+    float tyOff = ty + floor(ty * 0.125) * 8.0;
+  #if BPP8 == 1
+    float code = floor(tileno * 0.125);
+    color = floor(b0 * 0.0625);
+    code = code - floor(code * u2.z) * u2.w;
+    wordBase = code * 64.0;
+    float txQ = floor(tx * 0.25);
+    float txH = floor(txQ * 0.5);
+    float txQo = txQ - txH * 2.0;
+    float xq = txH * 32.0 + txQo * 8.0;
+    float rx = tx - txQ * 4.0;
+    wordOff = tyOff + xq;
+    float p1 = floor(rx * 0.5);
+    float p0 = rx - p1 * 2.0;
+    lane = 3.0 - p1 - p0 * 2.0;
+  #else
+    float code = floor(tileno * 0.25);
+    code = code - floor(code * u2.z) * u2.w;
+    wordBase = code * 32.0;
+    float txH = floor(tx * 0.125);
+    float xq = txH * 8.0;
+    float lx = tx - xq;
+    float pair = floor(lx * 0.5);
+    odd4 = lx - pair * 2.0;
+    wordOff = tyOff + xq;
+    float p1 = floor(pair * 0.5);
+    float p0 = pair - p1 * 2.0;
+    lane = 3.0 - p1 - p0 * 2.0;
+  #endif
+#endif
+
+    float wIdx = wordBase + wordOff;
+    float wy = floor(wIdx * 0.000244140625);
+    float wx = wIdx - wy * 4096.0;
+    float4 sWord = tex2D(scrtile, float2((wx + 0.5) * 0.000244140625, (wy + 0.5) * 0.000244140625));
+    float byteVal = pickByte(sWord, lane);
+
+#if BPP8 == 1
+    float pen = byteVal;
+#else
+    float hi = floor(byteVal * 0.0625);
+    float lo = byteVal - hi * 16.0;
+    float pen = lerp(hi, lo, odd4);
+#endif
+
+    if (pen < 0.5) discard;
+
+    float cIdx = u3.x * (color - floor(color * u3.z) * u3.y) + pen;
+    float4 colOut = tex2D(palTex, float2((cIdx + 0.5) * 0.000244140625, u1.z));
+    return float4(colOut.rgb, u3.w);
+}

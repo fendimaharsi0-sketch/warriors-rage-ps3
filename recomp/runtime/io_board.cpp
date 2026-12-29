@@ -8,6 +8,10 @@
 #include "hw.h"
 #include "input.h"
 #include "iomcu/tlcs870.h"
+#ifdef __PS3__
+#include "platform/ps3/ps3_log.h"
+#include "platform/ps3/ps3_spu_io.h"
+#endif
 
 #include <cstdio>
 #include <string>
@@ -29,8 +33,8 @@ uint64_t g_last_tick = 0, g_cycle_remainder = 0;
 uint64_t g_int0_off_at = 0;
 bool g_int0 = false;
 
-uint8_t dp_read(uint16_t a) { return g_dpram[(a & 0x7ff) ^ 3]; }
-void dp_write(uint16_t a, uint8_t v) { g_dpram[(a & 0x7ff) ^ 3] = v; }
+uint8_t dp_read(uint16_t a) { return g_dpram[(a & 0x7ff) ^ HW_BYTE_XOR]; }
+void dp_write(uint16_t a, uint8_t v) { g_dpram[(a & 0x7ff) ^ HW_BYTE_XOR] = v; }
 
 void ioport7_w(uint8_t data) {
     m_ex_ramaddr_upper = (data & 0x0c) >> 2;
@@ -49,11 +53,23 @@ extern "C" void io_board_init(const char* rom_dir, uint32_t ticks_per_frame) {
     g_dpram = (uint8_t*)hw_phys_words(0x1F808000);
     std::string path = std::string(rom_dir) + "/hng64/tmp87ph40an.bin";
     FILE* f = fopen(path.c_str(), "rb");
-    if (!f) { fprintf(stderr, "[io-mcu] %s not found: controls disabled\n", path.c_str()); return; }
+    if (!f) {
+        fprintf(stderr, "[io-mcu] %s not found: controls disabled\n", path.c_str());
+#ifdef __PS3__
+        ps3_subsys_set(PS3_SYS_IOMCU, PS3_STATE_FAILED, "tmp87ph40an.bin missing");
+#endif
+        return;
+    }
     std::vector<uint8_t> rom(0x8000);
     size_t n = fread(rom.data(), 1, rom.size(), f);
     fclose(f);
-    if (n != rom.size()) { fprintf(stderr, "[io-mcu] %s is the wrong size: controls disabled\n", path.c_str()); return; }
+    if (n != rom.size()) {
+        fprintf(stderr, "[io-mcu] %s is the wrong size: controls disabled\n", path.c_str());
+#ifdef __PS3__
+        ps3_subsys_set(PS3_SYS_IOMCU, PS3_STATE_FAILED, "tmp87ph40an.bin wrong size");
+#endif
+        return;
+    }
 
     g_mcu.port_in[0] = [] { return dp_read(dp_addr()); };
     g_mcu.port_out[0] = [](uint8_t d) { dp_write(dp_addr(), d); };
@@ -67,11 +83,29 @@ extern "C" void io_board_init(const char* rom_dir, uint32_t ticks_per_frame) {
     g_enabled = true;
     g_last_tick = g_ticks;
     fprintf(stderr, "[io-mcu] I/O board firmware running\n");
+#ifdef __PS3__
+    if (ps3_spu_io_init(rom.data())) {
+        ps3_subsys_set(PS3_SYS_IOMCU, PS3_STATE_RUNNING, "TLCS-870 on Cell SPU 0 (SPE 0)");
+    } else {
+        ps3_subsys_set(PS3_SYS_IOMCU, PS3_STATE_RUNNING, "TLCS-870 firmware running (PPU fallback)");
+    }
+#endif
 }
 
 // Main CPU wrote the command trigger (0x1F7021C4): MAME pulses the MCU's INT0 for ~1000 cycles.
 extern "C" void io_board_command_irq(void) {
     if (!g_enabled) return;
+#ifdef __PS3__
+    if (ps3_spu_io_ready()) {
+        if (ps3_spu_io_inflight()) {
+            uint32_t irqs = ps3_spu_io_wait(g_dpram);
+            if (irqs) hw_raise_irq(0x00020000);
+        }
+        g_int0 = true;
+        g_int0_off_at = g_ticks + 32;
+        return;
+    }
+#endif
     g_mcu.set_input_line(0, true);
     g_int0 = true;
     g_int0_off_at = g_ticks + 32;
@@ -80,6 +114,27 @@ extern "C" void io_board_command_irq(void) {
 // Catch the MCU up to the current time. Called regularly from hw_events.
 extern "C" void io_board_run(void) {
     if (!g_enabled) return;
+#ifdef __PS3__
+    if (ps3_spu_io_ready()) {
+        if (ps3_spu_io_inflight()) {
+            uint32_t irqs = ps3_spu_io_wait(g_dpram);
+            if (irqs) hw_raise_irq(0x00020000);
+        }
+        const uint64_t now = g_ticks;
+        const uint64_t elapsed = now - g_last_tick;
+        g_last_tick = now;
+        const uint64_t num = elapsed * MCU_CYCLES_PER_FRAME + g_cycle_remainder;
+        const int cycles = (int)(num / g_ticks_per_frame);
+        g_cycle_remainder = num % g_ticks_per_frame;
+        bool pulse = g_int0;
+        bool clr = g_int0 && (now >= g_int0_off_at);
+        if (clr) g_int0 = false;
+        if (cycles > 0 || pulse || clr) {
+            ps3_spu_io_start(cycles, pulse, clr, g_dpram, input_current().port);
+        }
+        return;
+    }
+#endif
     const uint64_t now = g_ticks;
     const uint64_t elapsed = now - g_last_tick;
     g_last_tick = now;

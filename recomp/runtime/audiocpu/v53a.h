@@ -38,17 +38,43 @@
 
 #pragma once
 
+#ifndef __SPU__
 #include <bit>
-#include <cstdint>
 #include <functional>
 #include <string>
+#endif
+#include <cstdint>
+
+#ifdef __SPU__
+extern "C" {
+uint8_t  spu_v53_mem_rb(uint32_t addr);
+void     spu_v53_mem_wb(uint32_t addr, uint8_t data);
+uint16_t spu_v53_mem_rw(uint32_t addr);
+void     spu_v53_mem_ww(uint32_t addr, uint16_t data);
+uint8_t  spu_v53_io_r8(uint16_t port);
+void     spu_v53_io_w8(uint16_t port, uint8_t data);
+uint16_t spu_v53_io_r16(uint16_t port);
+void     spu_v53_io_w16(uint16_t port, uint16_t data);
+uint8_t  spu_v53_dma_mem_r8(uint32_t addr);
+uint16_t spu_v53_dma_mem_r16(uint32_t offset);
+void     spu_v53_dma_mem_w16(uint32_t offset, uint16_t data);
+uint16_t spu_v53_dma_io_r16(int ch, uint32_t offset);
+void     spu_v53_dma_io_w16(int ch, uint32_t offset, uint16_t data);
+void     spu_v53_dma_hreq(int state);
+void     spu_v53_tout(int timer, int state);
+}
+#endif
 
 #include "v53a_pit8254.h"
 #include "v53a_pic8259.h"
 #include "v53a_dmau.h"
 #include "v53a_scu.h"
 
-static_assert(std::endian::native == std::endian::little, "V53A port assumes a little-endian host");
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+static constexpr uint32_t V53_BYTE_XOR = 0u;
+#else
+static constexpr uint32_t V53_BYTE_XOR = 3u;
+#endif
 
 namespace v53 {
 
@@ -66,33 +92,19 @@ public:
 	// SCU output pins reported through cb.scu_pin
 	enum ScuPin { SCU_TXD, SCU_RTS, SCU_DTR, SCU_RXRDY, SCU_TXRDY, SCU_TXEMPTY, SCU_SYNDET };
 
+#ifndef __SPU__
 	struct Callbacks
 	{
-		// ---- CPU program space (16-bit bus). Addresses are physical, after the V33
-		// address translation (XA mode, BRKXA/RETXA): 20 bits when XA is off, up to
-		// 24 bits when on (MAME's program space is 24 bits wide). If mem_read16 /
-		// mem_write16 are not set, word accesses are split into two byte calls.
-		// Word callbacks are only called with even addresses; odd word accesses are
-		// always split into two byte accesses (as MAME's read_word_unaligned does).
 		std::function<uint8_t(uint32_t addr)> mem_read8;
 		std::function<void(uint32_t addr, uint8_t data)> mem_write8;
 		std::function<uint16_t(uint32_t addr)> mem_read16;
 		std::function<void(uint32_t addr, uint16_t data)> mem_write16;
 
-		// ---- CPU I/O space (16-bit bus, 16-bit port addresses). Ports 0xff00-0xffff
-		// are the V53 fixed internal registers and never reach these callbacks; the
-		// relocatable TCU/ICU/DMAU/SCU block (OPHA/xULA/OPSEL) is also decoded
-		// internally, its unused holes are forwarded here like in MAME.
-		// io_read16/io_write16 only get even ports; if unset, split into byte calls.
 		std::function<uint8_t(uint16_t port)> io_read8;
 		std::function<void(uint16_t port, uint8_t data)> io_write8;
 		std::function<uint16_t(uint16_t port)> io_read16;
 		std::function<void(uint16_t port, uint16_t data)> io_write16;
 
-		// ---- DMAU (MAME devcb semantics: an unset read returns 0, an unset write
-		// does nothing; nothing is composed from other callbacks).
-		// 8-bit transfers (mode bit 0 = 0): 'addr' is the 24-bit DMA address.
-		// 16-bit transfers (mode bit 0 = 1): 'offset' is the DMA address >> 1, as in MAME.
 		std::function<uint8_t(uint32_t addr)> dma_mem_read8;                  // in_memr_cb
 		std::function<void(uint32_t addr, uint8_t data)> dma_mem_write8;      // out_memw_cb
 		std::function<uint16_t(uint32_t offset)> dma_mem_read16;              // in_mem16r_cb
@@ -105,19 +117,16 @@ public:
 		std::function<void(int state)> dma_eop;             // out_eop_cb
 		std::function<void(int ch, int state)> dma_dack;    // out_dack_cb<ch>
 
-		// ---- TCU outputs (tout_handler<0..2>). Not connected to the ICU internally
-		// on the V53: wire tout 2 to set_input_line(LINE_IRQ2, state) yourself.
 		std::function<void(int timer, int state)> tout;
 
-		// ---- SCU
 		std::function<void(int pin, int state)> scu_pin;    // ScuPin outputs
 		std::function<void(int state)> scu_sint;            // sint_handler_cb (not wired to the ICU on V53)
 
-		// ---- log of unimplemented / unusual events (MAME logerror). Optional.
 		std::function<void(const char *msg)> log;
 	};
 
 	Callbacks cb;
+#endif
 
 	explicit V53A(uint32_t clock = 32000000);
 
@@ -167,16 +176,26 @@ public:
 	// (CPU-local time during an instruction, event time during peripheral events)
 	uint64_t total_cycles() const { return now(); }
 	uint64_t log_count() const { return m_log_count; }
+#ifndef __SPU__
 	const std::string &last_log() const { return m_last_log; }
 	// Before a save state copies this object as raw bytes (sound.cpp): the one member that owns heap memory
 	// is emptied, so the copy holds nothing that could go stale.
 	void state_prepare() { m_last_log.clear(); m_last_log.shrink_to_fit(); }
+#else
+	void state_prepare() {}
+#endif
 	// Direct memory: sixteen 64 KB banks (bank[(address >> 16) & 15] is the bank's number) in a buffer of
 	// host-native 32-bit words (the byte at offset o is base[o ^ 3]), offsets masked with `mask`. This is
 	// the HNG64 sound board's layout; it must describe exactly what the mem_* callbacks do.
-	void set_fast_memory(uint8_t *base, const uint8_t *bank, uint32_t mask) { m_fast_base = base; m_fast_bank = bank; m_fast_mask = mask; }
+	void set_fast_memory(uint8_t *base, const uint8_t *bank, uint32_t mask) { m_fast_base = base; m_fast_bank = bank; m_fast_mask = mask; m_code_hi = 0xFFFFFFFFu; }
+	void invalidate_code_cache() { m_code_hi = 0xFFFFFFFFu; }
 	// profiling counters (sound.cpp, BURIKI_SNDPROF)
 	uint64_t stat_instr = 0, stat_slices = 0, stat_events = 0, stat_halted = 0, stat_kind[4] = {};
+	uint64_t stat_idle_skips = 0, stat_idle_cycles = 0;
+	uint8_t peek_byte(uint32_t lin) const {
+		if (!m_fast_base || !m_fast_bank) return 0;
+		return m_fast_base[fast_offset(lin & 0xfffff) ^ V53_BYTE_XOR];
+	}
 	uint8_t opsel() const { return m_OPSEL; }
 	uint8_t opha() const { return m_OPHA; }
 	uint8_t sctl() const { return m_SCTL; }
@@ -192,6 +211,21 @@ public:
 	void icu_request_eval();
 	void icu_int_w(int state) { set_int_line(state); }
 	void dma_resume();
+#ifdef __SPU__
+	void dmau_hreq(int state) { spu_v53_dma_hreq(state); }
+	void dmau_eop(int) {}
+	void dmau_dack(int, int) {}
+	uint8_t dmau_memr(uint32_t a) { return spu_v53_dma_mem_r8(a); }
+	void dmau_memw(uint32_t, uint8_t) {}
+	uint16_t dmau_mem16r(uint32_t o) { return spu_v53_dma_mem_r16(o); }
+	void dmau_mem16w(uint32_t o, uint16_t d) { spu_v53_dma_mem_w16(o, d); }
+	uint8_t dmau_ior(int, uint32_t) { return 0; }
+	void dmau_iow(int, uint32_t, uint8_t) {}
+	uint16_t dmau_io16r(int ch, uint32_t o) { return spu_v53_dma_io_r16(ch, o); }
+	void dmau_io16w(int ch, uint32_t o, uint16_t d) { spu_v53_dma_io_w16(ch, o, d); }
+	void scu_pin(int, int) {}
+	void scu_sint(int) {}
+#else
 	void dmau_hreq(int state) { if (cb.dma_hreq) cb.dma_hreq(state); }
 	void dmau_eop(int state) { if (cb.dma_eop) cb.dma_eop(state); }
 	void dmau_dack(int ch, int state) { if (cb.dma_dack) cb.dma_dack(ch, state); }
@@ -205,6 +239,7 @@ public:
 	void dmau_io16w(int ch, uint32_t o, uint16_t d) { if (cb.dma_io_write16) cb.dma_io_write16(ch, o, d); }
 	void scu_pin(int pin, int state) { if (cb.scu_pin) cb.scu_pin(pin, state); }
 	void scu_sint(int state) { if (cb.scu_sint) cb.scu_sint(state); }
+#endif
 
 private:
 	// ======================= scheduler =======================
@@ -233,7 +268,9 @@ private:
 	uint64_t m_brc_hz = 0;        // 0 = timer stopped
 
 	uint64_t m_log_count = 0;
+#ifndef __SPU__
 	std::string m_last_log;
+#endif
 
 	// ======================= V53 glue (v5x.cpp) =======================
 	enum opsel_mask
@@ -272,7 +309,11 @@ private:
 	// brc_sync() accounts for the ticks that were due before the current instruction began, and is called
 	// before anything that can touch the serial unit; brc_resched() afterwards schedules the next tick if
 	// the unit is no longer idle. The results are the same as ticking every time.
+#ifdef __SPU__
+	bool brc_lazy() const { return m_brc_hz && m_scu.clock_tick_is_idle(); }
+#else
 	bool brc_lazy() const { return m_brc_hz && !cb.scu_pin && !cb.scu_sint && m_scu.clock_tick_is_idle(); }
+#endif
 	void brc_sync();
 	void brc_resched();
 	int m_instr_elapsed = 0;      // clocks from the start of the slice to the start of the current instruction
@@ -327,18 +368,28 @@ private:
 	uint8_t mem_rb(uint32_t a)
 	{
 		a &= 0xffffff;
-		if (m_fast_base) return m_fast_base[fast_offset(a) ^ 3];
+#ifdef __SPU__
+		return spu_v53_mem_rb(a);
+#else
+		if (__builtin_expect(m_fast_base != nullptr, 1)) return m_fast_base[fast_offset(a) ^ V53_BYTE_XOR];
 		return cb.mem_read8 ? cb.mem_read8(a) : 0;
+#endif
 	}
 	void mem_wb(uint32_t a, uint8_t d)
 	{
 		a &= 0xffffff;
-		if (m_fast_base) { m_fast_base[fast_offset(a) ^ 3] = d; return; }
+#ifdef __SPU__
+		spu_v53_mem_wb(a, d);
+#else
+		if (__builtin_expect(m_fast_base != nullptr, 1)) { m_fast_base[fast_offset(a) ^ V53_BYTE_XOR] = d; return; }
 		if (cb.mem_write8) cb.mem_write8(a, d);
+#endif
 	}
 	uint8_t *m_fast_base = nullptr;
 	const uint8_t *m_fast_bank = nullptr;
 	uint32_t m_fast_mask = 0;
+	uint32_t m_code_hi = 0xFFFFFFFFu;
+	const uint8_t *m_code_ptr = nullptr;
 	uint16_t mem_rw(uint32_t a);
 	void mem_ww(uint32_t a, uint16_t d);
 
@@ -406,6 +457,10 @@ private:
 	typedef uint32_t (V53A::*nec_eahandler)();
 	static const nec_ophandler s_nec_instruction[256];
 	static const nec_eahandler s_GetEA[192];
+#ifdef __PS3__
+	inline uint32_t fast_get_ea(uint32_t modrm);
+	void fast_dispatch(uint8_t op);
+#endif
 
 	uint32_t v33_translate(uint32_t addr) const
 	{

@@ -227,6 +227,10 @@ int V53A::run(int cycles)
 
 void V53A::logerror(const char *fmt, ...)
 {
+#ifdef __SPU__
+	(void)fmt;
+	m_log_count++;
+#else
 	char buf[512];
 	va_list ap;
 	va_start(ap, fmt);
@@ -236,6 +240,7 @@ void V53A::logerror(const char *fmt, ...)
 	m_last_log = buf;
 	if (cb.log)
 		cb.log(buf);
+#endif
 }
 
 //**************************************************************************
@@ -520,16 +525,24 @@ void V53A::tout1_w(int state)
 		brc_resched();
 	}
 
+#ifdef __SPU__
+	spu_v53_tout(1, state);
+#else
 	if (cb.tout)
 		cb.tout(1, state);
+#endif
 }
 
 void V53A::tcu_out(int n, int state)
 {
 	if (n == 1)
 		tout1_w(state);
+#ifdef __SPU__
+	else spu_v53_tout(n, state);
+#else
 	else if (cb.tout)
 		cb.tout(n, state);
+#endif
 }
 
 // v53_device::internal_port_map + v33_base_device::v33_internal_port_map (0xff00-0xffff)
@@ -597,12 +610,24 @@ void V53A::fixed_reg_write(uint32_t port, uint8_t v)
 	}
 }
 
+#ifdef __PS3__
+extern "C" uint16_t ps3_snd_io_r16(uint16_t port);
+extern "C" void ps3_snd_io_w16(uint16_t port, uint16_t data, uint16_t mask);
+#endif
+
 uint8_t V53A::ext_io_read_byte(uint32_t port)
 {
 	port &= 0xffff;
 	if (port >= 0xff00)
 		return fixed_reg_read(port);
+#ifdef __SPU__
+	return spu_v53_io_r8(uint16_t(port));
+#elif defined(__PS3__)
+	const uint16_t w = ps3_snd_io_r16(uint16_t(port & ~1u));
+	return uint8_t((port & 1u) ? (w >> 8) : w);
+#else
 	return cb.io_read8 ? cb.io_read8(uint16_t(port)) : 0;
+#endif
 }
 
 void V53A::ext_io_write_byte(uint32_t port, uint8_t v)
@@ -613,8 +638,14 @@ void V53A::ext_io_write_byte(uint32_t port, uint8_t v)
 		fixed_reg_write(port, v);
 		return;
 	}
+#ifdef __SPU__
+	spu_v53_io_w8(uint16_t(port), v);
+#elif defined(__PS3__)
+	ps3_snd_io_w16(uint16_t(port & ~1u), (port & 1u) ? uint16_t(v << 8) : uint16_t(v), (port & 1u) ? 0xFF00u : 0x00FFu);
+#else
 	if (cb.io_write8)
 		cb.io_write8(uint16_t(port), v);
+#endif
 }
 
 uint16_t V53A::ext_io_read_word(uint32_t port)
@@ -622,8 +653,14 @@ uint16_t V53A::ext_io_read_word(uint32_t port)
 	port &= 0xfffe;
 	if (port >= 0xff00)
 		return uint16_t(fixed_reg_read(port) | (fixed_reg_read(port + 1) << 8));
+#ifdef __SPU__
+	return spu_v53_io_r16(uint16_t(port));
+#elif defined(__PS3__)
+	return ps3_snd_io_r16(uint16_t(port));
+#else
 	if (cb.io_read16)
 		return cb.io_read16(uint16_t(port));
+#endif
 	return uint16_t(ext_io_read_byte(port) | (ext_io_read_byte(port + 1) << 8));
 }
 
@@ -636,11 +673,19 @@ void V53A::ext_io_write_word(uint32_t port, uint16_t v)
 		fixed_reg_write(port + 1, uint8_t(v >> 8));
 		return;
 	}
+#ifdef __SPU__
+	spu_v53_io_w16(uint16_t(port), v);
+	return;
+#elif defined(__PS3__)
+	ps3_snd_io_w16(uint16_t(port), v, 0xFFFFu);
+	return;
+#else
 	if (cb.io_write16)
 	{
 		cb.io_write16(uint16_t(port), v);
 		return;
 	}
+#endif
 	ext_io_write_byte(port, uint8_t(v));
 	ext_io_write_byte(port + 1, uint8_t(v >> 8));
 }

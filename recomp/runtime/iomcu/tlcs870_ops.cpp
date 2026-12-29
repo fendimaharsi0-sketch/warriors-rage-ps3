@@ -14,75 +14,87 @@
 
 // Main dispatch handlers for these
 
+#include <array>
+
+// Branchless 256-entry direct dispatch table (critical for Cell SPU — no branch predictor!).
+// Plain function pointers avoid PPC64/SPU member-function-pointer thunk overhead.
+struct Tlcs870Dispatch {
+	using MainFn = void (*)(Tlcs870*, uint8_t);
+	template <void (Tlcs870::*M)(uint8_t)>
+	static void call_main(Tlcs870* c, uint8_t op) { (c->*M)(op); }
+
+	static constexpr std::array<MainFn, 256> build_main() {
+		std::array<MainFn, 256> t{};
+		for (int op = 0; op < 256; op++) t[op] = &call_main<&Tlcs870::do_illegal>;
+		t[0x00] = &call_main<&Tlcs870::do_NOP>;
+		t[0x01] = &call_main<&Tlcs870::do_SWAP_A>;
+		t[0x02] = &call_main<&Tlcs870::do_MUL_W_A>;
+		t[0x03] = &call_main<&Tlcs870::do_DIV_WA_C>;
+		t[0x04] = &call_main<&Tlcs870::do_RETI>;
+		t[0x05] = &call_main<&Tlcs870::do_RET>;
+		t[0x06] = &call_main<&Tlcs870::do_POP_PSW>;
+		t[0x07] = &call_main<&Tlcs870::do_PUSH_PSW>;
+		t[0x0a] = &call_main<&Tlcs870::do_DAA_A>;
+		t[0x0b] = &call_main<&Tlcs870::do_DAS_A>;
+		t[0x0c] = &call_main<&Tlcs870::do_CLR_CF>;
+		t[0x0d] = &call_main<&Tlcs870::do_SET_CF>;
+		t[0x0e] = &call_main<&Tlcs870::do_CPL_CF>;
+		t[0x0f] = &call_main<&Tlcs870::do_LD_RBS_n>;
+		for (int op = 0x10; op <= 0x13; op++) t[op] = &call_main<&Tlcs870::do_INC_rr>;
+		for (int op = 0x14; op <= 0x17; op++) t[op] = &call_main<&Tlcs870::do_LD_rr_mn>;
+		for (int op = 0x18; op <= 0x1b; op++) t[op] = &call_main<&Tlcs870::do_DEC_rr>;
+		t[0x1c] = &call_main<&Tlcs870::do_SHLC_A>;
+		t[0x1d] = &call_main<&Tlcs870::do_SHRC_A>;
+		t[0x1e] = &call_main<&Tlcs870::do_ROLC_A>;
+		t[0x1f] = &call_main<&Tlcs870::do_RORC_A>;
+		t[0x20] = &call_main<&Tlcs870::do_INC_inx>;
+		t[0x21] = &call_main<&Tlcs870::do_INC_inHL>;
+		t[0x22] = &call_main<&Tlcs870::do_LD_A_inx>;
+		t[0x23] = &call_main<&Tlcs870::do_LD_A_inHL>;
+		t[0x24] = &call_main<&Tlcs870::do_LDW_inx_mn>;
+		t[0x25] = &call_main<&Tlcs870::do_LDW_inHL_mn>;
+		t[0x26] = &call_main<&Tlcs870::do_LD_inx_iny>;
+		t[0x28] = &call_main<&Tlcs870::do_DEC_inx>;
+		t[0x29] = &call_main<&Tlcs870::do_DEC_inHL>;
+		t[0x2a] = &call_main<&Tlcs870::do_LD_inx_A>;
+		t[0x2b] = &call_main<&Tlcs870::do_LD_inHL_A>;
+		t[0x2c] = &call_main<&Tlcs870::do_LD_inx_n>;
+		t[0x2d] = &call_main<&Tlcs870::do_LD_inHL_n>;
+		t[0x2e] = &call_main<&Tlcs870::do_CLR_inx>;
+		t[0x2f] = &call_main<&Tlcs870::do_CLR_inHL>;
+		for (int op = 0x30; op <= 0x37; op++) t[op] = &call_main<&Tlcs870::do_LD_r_n>;
+		for (int op = 0x40; op <= 0x47; op++) t[op] = &call_main<&Tlcs870::do_SET_inxbit>;
+		for (int op = 0x48; op <= 0x4f; op++) t[op] = &call_main<&Tlcs870::do_CLR_inxbit>;
+		for (int op = 0x50; op <= 0x57; op++) t[op] = &call_main<&Tlcs870::do_LD_A_r>;
+		for (int op = 0x58; op <= 0x5f; op++) t[op] = &call_main<&Tlcs870::do_LD_r_A>;
+		for (int op = 0x60; op <= 0x67; op++) t[op] = &call_main<&Tlcs870::do_INC_r>;
+		for (int op = 0x68; op <= 0x6f; op++) t[op] = &call_main<&Tlcs870::do_DEC_r>;
+		for (int op = 0x70; op <= 0x77; op++) t[op] = &call_main<&Tlcs870::do_ALUOP_A_n>;
+		for (int op = 0x78; op <= 0x7f; op++) t[op] = &call_main<&Tlcs870::do_ALUOP_A_inx>;
+		for (int op = 0x80; op <= 0x9f; op++) t[op] = &call_main<&Tlcs870::do_JRS_T_a>;
+		for (int op = 0xa0; op <= 0xbf; op++) t[op] = &call_main<&Tlcs870::do_JRS_F_a>;
+		for (int op = 0xc0; op <= 0xcf; op++) t[op] = &call_main<&Tlcs870::do_CALLV_n>;
+		for (int op = 0xd0; op <= 0xd7; op++) t[op] = &call_main<&Tlcs870::do_JR_cc_a>;
+		for (int op = 0xd8; op <= 0xdf; op++) t[op] = &call_main<&Tlcs870::do_LD_CF_inxbit>;
+		for (int op = 0xe0; op <= 0xe7; op++) t[op] = &call_main<&Tlcs870::do_srcprefixtype_opcode>;
+		for (int op = 0xe8; op <= 0xef; op++) t[op] = &call_main<&Tlcs870::do_regprefixtype_opcode>;
+		for (int op = 0xf0; op <= 0xf7; op++) t[op] = &call_main<&Tlcs870::do_dstprefixtype_opcode>;
+		t[0xfa] = &call_main<&Tlcs870::do_LD_SP_mn>;
+		t[0xfb] = &call_main<&Tlcs870::do_JR_a>;
+		t[0xfc] = &call_main<&Tlcs870::do_CALL_mn>;
+		t[0xfd] = &call_main<&Tlcs870::do_CALLP_n>;
+		t[0xfe] = &call_main<&Tlcs870::do_JP_mn>;
+		t[0xff] = &call_main<&Tlcs870::do_ff_opcode>;
+		return t;
+	}
+};
+
+static constexpr auto k_tlcs_main_ops = Tlcs870Dispatch::build_main();
+
 void Tlcs870::decode()
 {
 	const uint8_t opbyte0 = READ8();
-
-	switch (opbyte0)
-	{
-	case 0x00: do_NOP(opbyte0); break;
-	case 0x01: do_SWAP_A(opbyte0); break;
-	case 0x02: do_MUL_W_A(opbyte0); break;
-	case 0x03: do_DIV_WA_C(opbyte0); break;
-	case 0x04: do_RETI(opbyte0); break;
-	case 0x05: do_RET(opbyte0); break;
-	case 0x06: do_POP_PSW(opbyte0); break;
-	case 0x07: do_PUSH_PSW(opbyte0); break;
-	case 0x0a: do_DAA_A(opbyte0); break;
-	case 0x0b: do_DAS_A(opbyte0); break;
-	case 0x0c: do_CLR_CF(opbyte0); break;
-	case 0x0d: do_SET_CF(opbyte0); break;
-	case 0x0e: do_CPL_CF(opbyte0); break;
-	case 0x0f: do_LD_RBS_n(opbyte0); break;
-	case 0x10: case 0x11: case 0x12: case 0x13: do_INC_rr(opbyte0); break;
-	case 0x14: case 0x15: case 0x16: case 0x17: do_LD_rr_mn(opbyte0); break;
-	case 0x18: case 0x19: case 0x1a: case 0x1b: do_DEC_rr(opbyte0); break;
-	case 0x1c: do_SHLC_A(opbyte0); break;
-	case 0x1d: do_SHRC_A(opbyte0); break;
-	case 0x1e: do_ROLC_A(opbyte0); break;
-	case 0x1f: do_RORC_A(opbyte0); break;
-	case 0x20: do_INC_inx(opbyte0); break;
-	case 0x21: do_INC_inHL(opbyte0); break;
-	case 0x22: do_LD_A_inx(opbyte0); break;
-	case 0x23: do_LD_A_inHL(opbyte0); break;
-	case 0x24: do_LDW_inx_mn(opbyte0); break;
-	case 0x25: do_LDW_inHL_mn(opbyte0); break;
-	case 0x26: do_LD_inx_iny(opbyte0); break;
-	case 0x28: do_DEC_inx(opbyte0); break;
-	case 0x29: do_DEC_inHL(opbyte0); break;
-	case 0x2a: do_LD_inx_A(opbyte0); break;
-	case 0x2b: do_LD_inHL_A(opbyte0); break;
-	case 0x2c: do_LD_inx_n(opbyte0); break;
-	case 0x2d: do_LD_inHL_n(opbyte0); break;
-	case 0x2e: do_CLR_inx(opbyte0); break;
-	case 0x2f: do_CLR_inHL(opbyte0); break;
-	default:
-		if (opbyte0 >= 0x30 && opbyte0 <= 0x37) do_LD_r_n(opbyte0);
-		else if (opbyte0 >= 0x40 && opbyte0 <= 0x47) do_SET_inxbit(opbyte0);
-		else if (opbyte0 >= 0x48 && opbyte0 <= 0x4f) do_CLR_inxbit(opbyte0);
-		else if (opbyte0 >= 0x50 && opbyte0 <= 0x57) do_LD_A_r(opbyte0);
-		else if (opbyte0 >= 0x58 && opbyte0 <= 0x5f) do_LD_r_A(opbyte0);
-		else if (opbyte0 >= 0x60 && opbyte0 <= 0x67) do_INC_r(opbyte0);
-		else if (opbyte0 >= 0x68 && opbyte0 <= 0x6f) do_DEC_r(opbyte0);
-		else if (opbyte0 >= 0x70 && opbyte0 <= 0x77) do_ALUOP_A_n(opbyte0);
-		else if (opbyte0 >= 0x78 && opbyte0 <= 0x7f) do_ALUOP_A_inx(opbyte0);
-		else if (opbyte0 >= 0x80 && opbyte0 <= 0x9f) do_JRS_T_a(opbyte0);
-		else if (opbyte0 >= 0xa0 && opbyte0 <= 0xbf) do_JRS_F_a(opbyte0);
-		else if (opbyte0 >= 0xc0 && opbyte0 <= 0xcf) do_CALLV_n(opbyte0);
-		else if (opbyte0 >= 0xd0 && opbyte0 <= 0xd7) do_JR_cc_a(opbyte0);
-		else if (opbyte0 >= 0xd8 && opbyte0 <= 0xdf) do_LD_CF_inxbit(opbyte0);
-		else if (opbyte0 >= 0xe0 && opbyte0 <= 0xe7) do_srcprefixtype_opcode(opbyte0);
-		else if (opbyte0 >= 0xe8 && opbyte0 <= 0xef) do_regprefixtype_opcode(opbyte0);
-		else if (opbyte0 >= 0xf0 && opbyte0 <= 0xf7) do_dstprefixtype_opcode(opbyte0);
-		else if (opbyte0 == 0xfa) do_LD_SP_mn(opbyte0);
-		else if (opbyte0 == 0xfb) do_JR_a(opbyte0);
-		else if (opbyte0 == 0xfc) do_CALL_mn(opbyte0);
-		else if (opbyte0 == 0xfd) do_CALLP_n(opbyte0);
-		else if (opbyte0 == 0xfe) do_JP_mn(opbyte0);
-		else if (opbyte0 == 0xff) do_ff_opcode(opbyte0);
-		else do_illegal(opbyte0); // 08, 09, 27, 38-3f, f8, f9
-		break;
-	}
+	k_tlcs_main_ops[opbyte0](this, opbyte0);
 }
 
 void Tlcs870::do_illegal(uint8_t opbyte0)

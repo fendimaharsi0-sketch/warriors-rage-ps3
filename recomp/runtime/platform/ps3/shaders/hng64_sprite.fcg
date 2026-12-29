@@ -1,0 +1,58 @@
+// HNG64 2D Hardware Sprite Fragment Shader (RSX NV40 / fp40) — optimized (zero divides, branchless pickByte + byteIn8)
+// tex0 (sprtile): 4096x4096 A8R8G8B8 linear (exact 64 MB sprtile.bin in RSX GDDR3 VRAM)
+// tex1 (palTex):  4096x3 A8R8G8B8 linear (row 0 = pal_main)
+
+float pickByte(float4 w, float lane) {
+    float4 m = float4(abs(float4(lane, lane, lane, lane) - float4(0.0, 1.0, 2.0, 3.0)) < 0.5);
+    return floor(dot(w.argb, m) * 255.0 + 0.5);
+}
+
+float4 main(
+    float2 inUV  : TEXCOORD0,
+    float4 inDat : TEXCOORD1,
+    uniform sampler2D sprtile : TEXUNIT0,
+    uniform sampler2D palTex  : TEXUNIT1,
+    uniform float4 uAlpha
+) : COLOR {
+    float tx = clamp(floor(inUV.x * 16.0), 0.0, 15.0);
+    float ty = clamp(floor(inUV.y * 16.0), 0.0, 15.0);
+    float code = inDat.x;
+    float colorBase = inDat.y;
+    float is4bpp = inDat.z;
+
+    float pair, lx, odd4 = 0.0, halfX = 0.0;
+    if (is4bpp > 0.5) {
+        pair = floor(tx * 0.5);
+        odd4 = tx - pair * 2.0;
+        halfX = 0.0;
+    } else {
+        halfX = (tx >= 8.0) ? 32.0 : 0.0;
+        lx = tx - ((tx >= 8.0) ? 8.0 : 0.0);
+        pair = lx;
+    }
+
+    // Exact HNG64 sprite byte permutation {7,3,6,2,5,1,4,0}:
+    //   wOff = 1 - (pair & 1), lane = 3 - (pair >> 1)
+    float halfP = floor(pair * 0.5);
+    float oddP  = pair - halfP * 2.0;
+    float wOff  = 1.0 - oddP;
+    float lane  = 3.0 - halfP;
+    float wIdx  = code * lerp(64.0, 32.0, is4bpp) + halfX + ty * 2.0 + wOff;
+
+    float wy = floor(wIdx * 0.000244140625);
+    float wx = wIdx - wy * 4096.0;
+    float4 sWord = tex2D(sprtile, float2((wx + 0.5) * 0.000244140625, (wy + 0.5) * 0.000244140625));
+    float byteVal = pickByte(sWord, lane);
+
+    float pen = byteVal;
+    if (is4bpp > 0.5) {
+        float hi = floor(byteVal * 0.0625);
+        float lo = byteVal - hi * 16.0;
+        pen = lerp(hi, lo, odd4);
+    }
+
+    if (pen < 0.5) discard;
+
+    float4 colOut = tex2D(palTex, float2((colorBase + pen + 0.5) * 0.000244140625, 0.16666667));
+    return float4(colOut.rgb, uAlpha.x);
+}
