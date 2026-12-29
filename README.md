@@ -113,5 +113,5 @@ python3 tools/sams64_2/build_ps3_pkg.py --byog
 - **[N64Recomp](https://github.com/N64Recomp/N64Recomp)** (MIT) — MIPS static recompiler.
 - **PSL1GHT / ps3dev** — open-source PlayStation 3 homebrew SDK.
 
-This is an unofficial fan project and is not affiliated with SNK or Sony Interactive Entertainment.
+This is an unofficial fan project and is not affiliated with SNK Corporation.
 *Samurai Shodown*, *Samurai Spirits*, and *Hyper Neo Geo 64* are trademarks of SNK Corporation.
