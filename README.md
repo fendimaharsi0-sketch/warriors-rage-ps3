@@ -3,14 +3,14 @@
 # Warriors Rage PS3
 
 **Native PlayStation 3 port of *Samurai Shodown 64: Warriors Rage* (`sams64_2`).**<br>
-Static MIPS-to-C recompilation of SNK's 1998 Hyper Neo Geo 64 arcade fighter, optimized for **Cell BE (PPU + 3 SPEs) + RSX GPU** at **locked 60 FPS**.
+Static MIPS-to-C recompilation of SNK's 1998 Hyper Neo Geo 64 arcade fighter, optimized for **Cell BE (PPU + 3 SPEs) + RSX GPU**
 
 Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage-) · [Build](#build-from-source) · [BYOG Setup](#byog-setup-bring-your-own-game) · [Controls](#controls) · [Credits](#credits-and-licenses)
 
 </div>
 
 > [!IMPORTANT]
-> **This repository does NOT contain any copyrighted game ROMs, BIOS files, extracted assets, or SNK artwork.**
+> **This repository does NOT contain any copyrighted game ROMs, BIOS files, extracted assets.**
 > You must supply your own legally dumped MAME ROM sets: **`sams64_2.zip`** and **`hng64.zip`**.
 > The distributable `.pkg` built with `--byog` contains **zero ROM bytes** — assets are verified by exact `(size, CRC-32)` and extracted directly on your PS3 from `/dev_hdd0/ROMS` or USB storage.
 
@@ -18,7 +18,7 @@ Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage
 
 ## Features
 
-- **Locked 60.0 Hz Performance on Real PS3 Hardware** (`1920×1080` HDMI output, tested on CFW PS3):
+- **Good Performance on Real PS3 Hardware** (`1920×1080` HDMI output, tested on CFW PS3):
   - **2x Hybrid Resolution** (`1024×896` output / **`1024×1024` 3D**, 2D kept razor-sharp at native 1×): **59.9 FPS** locked.
   - **True 16:9 Widescreen** (arena fights only, ported from ReSho64-2): expanded 3D FOV, widened SPU frustum, extended ROZ/scroll tilemap wings, un-stretched sprites, edge-shifted HUD (`±85` arcade px), automatic **4:3 pillarbox** on title/select/story/service menus — **59.9 FPS** locked (`flip med 3.80 ms`).
   - **240p Consumer CRT Post-Processing Filters**: `OFF`, `SCANLINE`, `CRT-FLAT`, `CRT-CURVE` (`hng64_post.fcg`, auto-locked to `1X (CRT LOCK)` for locked **59.9 FPS**).
