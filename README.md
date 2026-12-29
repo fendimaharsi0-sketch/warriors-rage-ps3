@@ -1,11 +1,15 @@
 <div align="center">
 
+<img src="docs/images/warriors-rage-banner.jpg" alt="Warriors Rage PS3" width="100%">
+
 # Warriors Rage PS3
 
 **Native PlayStation 3 port of *Samurai Shodown 64: Warriors Rage* (`sams64_2`).**<br>
 Static MIPS-to-C recompilation of SNK's 1998 Hyper Neo Geo 64 arcade fighter, optimized for **Cell BE (PPU + 3 SPEs) + RSX GPU**
 
-Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage-) · [Build](#build-from-source) · [BYOG Setup](#byog-setup-bring-your-own-game) · [Controls](#controls) · [Credits](#credits-and-licenses)
+**59.9 FPS · 2x Hybrid Resolution · True 16:9 Widescreen · 240p CRT Filters · BYOG Installer**
+
+Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage-) · [Screenshots](#screenshots) · [Build](#build-from-source) · [BYOG Setup](#byog-setup-bring-your-own-game) · [Controls](#controls) · [Credits](#credits-and-licenses)
 
 </div>
 
@@ -13,6 +17,12 @@ Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage
 > **This repository does NOT contain any copyrighted game ROMs, BIOS files, extracted assets.**
 > You must supply your own legally dumped MAME ROM sets: **`sams64_2.zip`** and **`hng64.zip`**.
 > The distributable `.pkg` built with `--byog` contains **zero ROM bytes** — assets are verified by exact `(size, CRC-32)` and extracted directly on your PS3 from `/dev_hdd0/ROMS` or USB storage.
+
+---
+
+## Screenshots
+
+<img src="docs/images/warriors-rage-collage.jpg" alt="Warriors Rage PS3 gameplay" width="100%">
 
 ---
 
