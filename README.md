@@ -7,7 +7,7 @@
 **Native PlayStation 3 port of *Samurai Shodown 64: Warriors Rage* (`sams64_2`).**<br>
 Static MIPS-to-C recompilation of SNK's 1998 Hyper Neo Geo 64 arcade fighter, optimized for **Cell BE (PPU + 3 SPEs) + RSX GPU**
 
-**59.9 FPS · 2x Hybrid Resolution · True 16:9 Widescreen · 240p CRT Filters · BYOG Installer**
+**2x Hybrid Resolution · True 16:9 Widescreen · 240p CRT Filters · BYOG Installer**
 
 Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage-) · [Screenshots](#screenshots) · [Build](#build-from-source) · [BYOG Setup](#byog-setup-bring-your-own-game) · [Controls](#controls) · [Credits](#credits-and-licenses)
 
@@ -29,9 +29,9 @@ Based on [SamuRecomp 2](https://github.com/nnnns75/samourai-64---2-warriors-rage
 ## Features
 
 - **Good Performance on Real PS3 Hardware** (`1920×1080` HDMI output, tested on CFW PS3):
-  - **2x Hybrid Resolution** (`1024×896` output / **`1024×1024` 3D**, 2D kept razor-sharp at native 1×): **59.9 FPS**.
-  - **True 16:9 Widescreen** (arena fights only, ported from ReSho64-2): expanded 3D FOV, widened SPU frustum, extended ROZ/scroll tilemap wings, un-stretched sprites, edge-shifted HUD (`±85` arcade px), automatic **4:3 pillarbox** on title/select/story/service menus — **59.9 FPS** (`flip med 3.80 ms`).
-  - **240p Consumer CRT Post-Processing Filters**: `OFF`, `SCANLINE`, `CRT-FLAT`, `CRT-CURVE` (`hng64_post.fcg`, auto-locked to `1X (CRT LOCK)` for  **59.9 FPS**).
+  - **2x Hybrid Resolution** (`1024×896` output / **`1024×1024` 3D**, 2D kept razor-sharp at native 1×)
+  - **True 16:9 Widescreen** (arena fights only, ported from ReSho64-2): expanded 3D FOV, widened SPU frustum, extended ROZ/scroll tilemap wings, un-stretched sprites, edge-shifted HUD (`±85` arcade px), automatic **4:3 pillarbox** on title/select/story/service menus
+  - **240p Consumer CRT Post-Processing Filters**: `OFF`, `SCANLINE`, `CRT-FLAT`, `CRT-CURVE` (`hng64_post.fcg`, auto-locked to `1X (CRT LOCK)`).
 - **On-PS3 BYOG Installer (`ps3_byog.cpp`)**:
   - Zero-dependency pure-C++ **RFC 1951 DEFLATE** decompressor + **IEEE CRC-32** + **ZIP** reader built right into the PS3 executable (PowerPC Big-Endian safe).
   - Automatically scans internal HDD (`/dev_hdd0/ROMS`, `/dev_hdd0/roms`) and USB drives (`/dev_usb000`–`/dev_usb007`).
